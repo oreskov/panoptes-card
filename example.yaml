@@ -158,7 +158,7 @@ cameras:
       - entity: light.driveway_floodlight
         name: Floodlight
         display: light-slider
-        on_picture: left
+        on_picture: top-left
         pic_show: name_icon_value
       - entity: select.driveway_mode
         display: chips
@@ -248,3 +248,55 @@ cameras:
       pos: bottom-right        # top-left, top, top-right, left, center, right (default), bottom-left, bottom, bottom-right
       color: accent            # white (default), accent or custom (then color_custom: '#4fd8ff')
       opacity: 0.6             # visibility until you point at the arrows (0 to 1)
+---
+# 14) Panel buttons with actions: a service call without an entity, a link to another page, and more info on a sensor
+type: custom:panoptes-card
+cameras:
+  - name: Front door
+    streams:
+      - {name: HD, url: front_door_hd}
+      - {name: SD, url: front_door_sd}
+    panel_mode: custom
+    panel_items:
+      - name: Say hello
+        icon: mdi:bullhorn
+        on_picture: top-left
+        tap_action:
+          action: perform-action
+          perform_action: tts.speak
+          target: {entity_id: tts.home_assistant_cloud}
+          data: {media_player_entity_id: media_player.hall, message: "Hello"}
+      - name: Garage
+        icon: mdi:garage
+        display: button          # one button with icon and name (row is the default, icon is a round icon)
+        tap_action:
+          action: navigate
+          navigation_path: /lovelace/garage
+      - entity: sensor.front_door_temperature
+        tap_action: {action: more-info}
+---
+# 15) Place everything yourself: nine places (top-left, top-center, top-right, middle-left, center, middle-right, bottom-left, bottom-center, bottom-right)
+type: custom:panoptes-card
+cam_label: true
+title_position: top-left         # the title and the camera label share the top left
+cam_label_pos: top-left
+quality_position: bottom-right   # HD/SD button
+panel_button_position: top-right
+nav_position: sides              # one arrow on each side
+controls_position: bottom-left   # fullscreen, screenshot and sound gathered in the corner
+readout_position: bottom-center  # technical readout
+cameras:
+  - name: Front door
+    streams:
+      - {name: HD, url: front_door_hd}
+      - {name: SD, url: front_door_sd}
+    ptz:
+      service: button.press
+      data_left: {entity_id: button.front_door_move_left}
+      data_right: {entity_id: button.front_door_move_right}
+      data_up: {entity_id: button.front_door_move_up}
+      data_down: {entity_id: button.front_door_move_down}
+      pos: middle-right
+  - name: Garden
+    streams:
+      - {name: HD, url: garden_hd}

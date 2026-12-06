@@ -8,7 +8,7 @@ A Home Assistant card for go2rtc camera streams. HD/SD switching, PTZ, a control
 - HD on the main camera and in fullscreen, SD on thumbnails and in the grid.
 - Camera switching with 16 effects (plus random). The old picture stays until the new camera plays.
 - Fullscreen for the whole card, with camera switching by arrows, thumbnails, swipe or arrow keys.
-- A control panel per camera that you build yourself: switches, lights, selects, buttons, numbers and sensors, in the panel or directly on the picture.
+- A control panel per camera that you build yourself: switches, lights, selects, buttons, numbers and sensors, and buttons that run any action, in the panel or directly on the picture.
 - PTZ with arrows you can style (look, size, color and placement), and a privacy mode with animated covers.
 - Digital zoom with wheel, double click, drag and pinch.
 - Picture fit (contain, fill or cover) for the card, for each camera and for fullscreen, also separately for phones and tablets.
@@ -149,7 +149,7 @@ The color effects follow the accent color (`accent_color`). The effects use stil
 
 With `carousel: true` the card switches between the cameras by itself. It pauses while you use the card (hover, touch, zoom or an open panel) and starts again after a few seconds without activity. It also pauses when the tab is hidden or the card is out of view. Cameras with privacy turned on are skipped. In the grid layout nothing happens. Turn it on under **Layout** in the editor.
 
-The pause button (`carousel_pause`, on by default) lets you hold the carousel yourself. It sits in the top right, in the same row as the panel button and the quality button (HD/SD), furthest to the left. Press it again to continue. It is also available in fullscreen, and the pause is not saved when the page reloads.
+The pause button (`carousel_pause`, on by default) lets you hold the carousel yourself. It sits in the top right by default, in the same row as the panel button and the quality button (HD/SD). `carousel_pause_position` moves it to any of the nine places (see "Placing things on the picture"). Press it again to continue. It is also available in fullscreen, and the pause is not saved when the page reloads.
 
 ## Fullscreen
 
@@ -212,7 +212,7 @@ cameras:
         icon: mdi:lightbulb
         display: light-slider               # how it looks (see below)
         color_on: "#ffb000"
-        on_picture: left                    # also directly on the picture
+        on_picture: top-left                # also directly on the picture (nine places, see below)
         pic_show: name_icon_value           # what the picture shows (see below)
       - entity: select.driveway_mode
         display: chips
@@ -221,12 +221,52 @@ cameras:
 
 - **Entities:** `switch`, `input_boolean`, `light`, `fan` (toggle), `select`, `input_select` (choose an option), `button`, `input_button` (press), `script`, `scene` (run), `number`, `input_number` (slider) and read-only `sensor`, `binary_sensor`.
 - **display:** `auto` (the card chooses), `toggle`, `light-slider`, `select`, `chips`, `dropdown`, `button`, `slider` or `value`.
-- **Item settings:** `name`, `icon`, `color` and `color_on` (a color), `in_panel` (default `true`), `on_picture` (`none`, `left` or `right`), `pic_show` and `hide_ptz`.
+- **Item settings:** `name`, `icon`, `color` and `color_on` (a color), `in_panel` (default `true`), `on_picture` (`none` or one of nine places, see below), `pic_show` and `hide_ptz`.
 - **pic_show:** what an element shows on the picture. Default: only the icon on switches and buttons, icon and value on read-outs. Other choices: `icon`, `value` (status only), `icon_value`, `name_icon_value` and `name`. Buttons have no status, so they keep their icon.
 - **Status text:** the status is shown in Home Assistant's own wording and language (for example "Off" or "Slukket").
 - **Copy a whole panel:** under the element list, "Copy panel" stores the camera's panel and "Paste panel" puts it on another camera, also on another dashboard. If pasting does not work in your browser, a text box appears where you paste the copied text. A camera with the standard panel has nothing to copy until you press "Insert standard elements". The entity names follow along, so change them on the new camera.
-- **On the picture:** elements with `on_picture` sit in two columns under the title row. If there is no room, they move into the panel. They keep clear of the PTZ arrows, the side arrows and the panel. Select and slider elements on the picture are read-only.
-- **Services:** the card only calls a few services: switch on/off, select option, button press, script and scene on, number set value and light brightness.
+- **On the picture:** `on_picture` puts an element directly on the picture, on the large camera and in fullscreen. The places are `top-left`, `top`, `top-right`, `middle-left`, `center`, `middle-right`, `bottom-left`, `bottom` and `bottom-right` (`top-center` and `bottom-center` also work). Elements in the same place stand together: in a column at the sides and in the middle, in a row at the top and bottom. The elements share their place with everything else that stands there and make room for it (see "Placing things on the picture"), so nothing overlaps; the corner is free when nothing else is placed there. If there is no room, the rest moves into the panel. The older values `left` and `right` still work and mean `top-left` and `top-right`. Select and slider elements on the picture are read-only.
+- **Services:** without an action the card only calls a few services: switch on/off, select option, button press, script and scene on, number set value and light brightness. Anything else comes from an action you choose (see below).
+
+### Actions
+
+An element can run an action when you tap it. It is set with `tap_action`, in the editor under **Action on tap**. An element does not need an entity if its action does not use one, so a button can just do something.
+
+```yaml
+panel_mode: custom
+panel_items:
+  - name: Say hello                   # no entity, just a button
+    icon: mdi:bullhorn
+    on_picture: top-left
+    tap_action:
+      action: perform-action
+      perform_action: tts.speak
+      target: {entity_id: tts.home_assistant_cloud}
+      data: {media_player_entity_id: media_player.hall, message: "Hello"}
+  - name: Garage
+    icon: mdi:garage
+    display: button                   # one button with icon and name
+    tap_action:
+      action: navigate
+      navigation_path: /lovelace/garage
+  - name: Vacuum
+    icon: mdi:pause
+    button_text: Pause                # text on the small button in the row
+    tap_action:
+      action: perform-action
+      perform_action: vacuum.pause
+      target: {entity_id: vacuum.hall}
+  - entity: sensor.driveway_temperature
+    tap_action: {action: more-info}   # tap to open the entity's history
+```
+
+- **action:** `perform-action` (call a service, with `perform_action`, `data` and `target`), `toggle`, `more-info` or `navigate` (with `navigation_path`). The older names `call-service`, `service` and `service_data` work too.
+- **Without an entity:** only `perform-action` and `navigate` work. `toggle` and `more-info` need the element's entity.
+- **With an entity:** the action replaces the automatic behavior of switches, lights, buttons and sensors. The element is then a button, but it is still shown as on when the entity is on, so `color_on` works. Selects and numbers keep their own list or slider.
+- **Icon:** without an `icon`, an element with `perform-action` and no entity uses the icon Home Assistant has for that action (for example the dock icon for `vacuum.return_to_base`). `toggle`, `more-info` and `navigate` get a fixed icon. If Home Assistant has no icon for the action, the card shows a neutral one. An `icon` you set always wins.
+- **display:** how an element with an action looks in the panel. `row` (default) is a row with its name and a small button, `button` is one button with the icon and name, and `icon` is a round icon button. In the editor it is under **Shown as**.
+- **button_text:** the text on the small button in the row (default "Press"). It is not used with `button` and `icon`.
+- **On the picture:** an element with an action is an icon button, like a switch. `pic_show` can add its name.
 
 ### Panel look
 
@@ -243,6 +283,31 @@ These settings apply to the whole card (the Panel tab in the editor).
 | `panel_color_on` | `accent` | Color for "on" in the panel and on the picture: `accent` or `custom` (see `panel_color_on_custom`). An element's own color wins. |
 | `panel_color_on_custom` | | Your own color, for example `"#ff00ff"`. |
 | `privacy_hides_others` | `true` | While privacy is on, hide all other elements. Set `false` to keep them visible. |
+
+### Placing things on the picture
+
+Everything on the picture stands in one of nine places: top, middle and bottom on the left, in the centre and on the right. The names are `top-left`, `top-center`, `top-right`, `middle-left`, `center`, `middle-right`, `bottom-left`, `bottom-center` and `bottom-right`.
+
+| What | Setting | Default |
+|---|---|---|
+| Title and status | `title_position` | `top-center` |
+| Camera label | `cam_label_pos` (also `_small` and `_fs`) | `top-left` |
+| HD/SD button | `quality_position` | `top-right` |
+| Carousel pause button | `carousel_pause_position` | `top-right` |
+| Panel button | `panel_button_position` | `top-right` |
+| Button row (fullscreen, screenshot, picture-in-picture, sound) | `controls_position` | bottom, full width |
+| Technical readout | `readout_position` | bottom, full width |
+| Camera switch | `nav_position` | `bottom` |
+| PTZ arrows | `ptz.pos` | `right` (middle right) |
+| Panel elements on the picture | `on_picture` (per element) | |
+
+Things in the same place stand after each other in a fixed order, and nothing overlaps: title, camera label, pause button, panel button, HD/SD button and camera switch in a row, then the readout, the button row, the PTZ arrows and the panel elements below (or above, at the bottom). A place that holds nothing takes no space, so an element placed top left sits in the corner when nothing else is there, and moves down when the title is placed there too.
+
+Fine-tuning the distances: `title_offset` sets how far the top row stands from the top edge (default 14 px), and `cam_label_offset` and `cam_label_side` move the whole row the camera label stands in, so the label and everything beside it follow. Without `cam_label_offset` the label follows `title_offset`, so everything in the top row lines up. If the label stands lower than the HD/SD and pause buttons, a value in `cam_label_offset` is the reason: remove it to bring it back in line.
+
+The places share the height of the picture. When there is no room for all panel elements on the picture, the rest go into the panel. The button row and the readout stay at the bottom over the full width until you give them a place.
+
+The older names `top`, `bottom`, `left` and `right` still work.
 
 ## Startup animation
 
@@ -273,11 +338,12 @@ Everything can be set in the visual editor. Default values are not written to th
 | `layout` | `auto` | `auto`, `focus`, `grid` or `single`. See "Several cameras". |
 | `switch_effect` | `soft` in Single, `slide` in Focus + strip | Effect when switching camera. See the list under "Switching camera and quality". |
 | `camera_nav` | `true` | With `layout: single` and several cameras: arrows at the sides and dots at the bottom to switch camera. On touch you can also swipe. |
-| `nav_position` | `bottom` | Placement of the camera switch: `bottom` (a pill with dots at the bottom) or `sides` (arrows at the sides). |
+| `nav_position` | `bottom` | Placement of the camera switch: `sides` (one arrow on each side) or one of the nine places (`top-left` to `bottom-right`), where arrows and dots stand together in a pill. `bottom` is the bottom centre. |
 | `carousel` | `false` | Carousel: switches the shown camera automatically (layout Single, and the main camera in Focus + strip). |
 | `carousel_interval` | `10` | Seconds between switches (3 to 600). The editor offers 5, 10, 15, 30 and 60. |
 | `carousel_bar` | `true` | A thin line at the bottom that fills up toward the next switch. |
-| `carousel_pause` | `true` | Pause button for the carousel (next to the panel button), so you can hold it yourself. Only shown when the carousel is on. |
+| `carousel_pause` | `true` | Pause button for the carousel, so you can hold it yourself. Only shown when the carousel is on. |
+| `carousel_pause_position` | `top-right` | Placement of the pause button. |
 | `fullscreen_nav` | `true` | Switch camera in fullscreen. When off, fullscreen shows only the camera you opened. |
 | `fullscreen_nav_modes` | `[arrows, swipe, keys]` | How to switch in fullscreen: `arrows` (arrows and dots), `thumbs` (thumbnails), `swipe`, `keys` (arrow keys). |
 | `fullscreen_carousel` | `true` | The carousel also switches camera in fullscreen. |
@@ -320,6 +386,7 @@ cameras:
 | `muted` | `true` | Sound off by default. |
 | `ui` | `own` | Buttons on the picture: `own` (the card's own buttons: fullscreen, screenshot, picture-in-picture, play, sound; the same on every device), `browser` (the browser's own player controls, only on the large camera, never on small tiles; they look different in every browser) or `none` (a clean picture, the browser's picture-in-picture button is hidden too). |
 | `pip` | `auto` | Only with `ui: own`. Picture-in-picture: `auto` (the card's button only on a computer), `always`, `never` (hides only the card's own button), `own` (keeps the card's own button and hides the browser's, for example Firefox's small PiP button) or `off` (turns PiP off completely on the video). |
+| `controls_position` | `auto` | Only with `ui: own`. Placement of the button row (fullscreen, screenshot, picture-in-picture, play, sound). `auto` is the bottom, over the full width. With one of the nine places the buttons stand together there. |
 | `digital_zoom` | `true` | Zoom and pan with wheel, double click, drag and pinch. |
 | `double_tap_zoom` | `true` | Double click (computer) and double tap (touch) zoom in and out. Can be turned off without losing wheel, drag and pinch. |
 | `pause_offscreen` | `true` | Stops the stream when the card is out of view or the tab is hidden. Turned off, it keeps running out of view but still stops in a hidden tab. |
@@ -337,7 +404,9 @@ cameras:
 | `accent_color_custom` | | Your own color, used when `accent_color: custom`. Chosen with the color picker in the editor and saved as `#rrggbb` (YAML can also have `rgb(79 216 255)`). |
 | `intro` | `focus` | Startup: `focus`, `boot`, `frame`, `scan`, `iris`, `tv`, `blinds` or `none`. |
 | `intro_speed` | `normal` | `fast`, `normal` or `slow`. |
-| `title_position` | `top-center` | Placement of the title: `top-left`, `top-center`, `top-right`, `bottom-center` or `hidden`. |
+| `title_position` | `top-center` | Placement of the title: one of the nine places or `hidden`. |
+| `quality_position` | `top-right` | Placement of the HD/SD button. |
+| `readout_position` | `auto` | Placement of the technical readout. `auto` is the bottom, over the full width, above the button row. |
 | `title_offset` | `14` | Distance of the title from the edge in pixels (0 to 100). |
 | `readout` | | Technical readout at the bottom of the large camera. A list with `connection`, `resolution`, `fps`, `bitrate`, `clock`. The default is `connection`, `resolution`, `clock`. `readout: []` hides it. |
 | `show_status` | `false` | Shows the connection type (RTC, MSE and so on) next to the name. |
@@ -354,11 +423,11 @@ A small label next to the title, by default `CAM 01` (the camera's place in the 
 | `cam_label_color` | `auto` | Text color: `auto` (the style chooses), `white`, `accent` or `custom` (see `cam_label_color_custom`). With `accent` or `custom` the filled tab gets a dark background. |
 | `cam_label_color_custom` | | Your own color (for example `"#ffb000"`) when `cam_label_color: custom`. |
 | `cam_label_text` | `number` | What the label shows: `number` (CAM number) or `name` (the camera's name, so the label can replace the title; hide the title with `title_position: hidden`). A `label` on the camera always wins. |
-| `cam_label_pos` | `top-left` | Placement on the large camera and in Single: `top-left`, `top-center`, `top-right`, `bottom-left`, `bottom-center`, `bottom-right` or `hidden`. At the top the label sits next to the title, at the bottom above the technical readout (bottom center, like the title). |
+| `cam_label_pos` | `top-left` | Placement on the large camera and in Single: one of the nine places or `hidden`. |
 | `cam_label_pos_small` | `top-left` | The same for small tiles (strip and grid). |
 | `cam_label_pos_fs` | `top-left` | The same for fullscreen. |
-| `cam_label_offset` | `14` | Distance from the top or bottom in px (0 to 100). Applies at top and bottom center, like `title_offset`. |
-| `cam_label_side` | `12` | Distance from the left or right edge in px (0 to 100) when the label is in a corner. |
+| `cam_label_offset` | follows `title_offset` | Distance from the top edge in px (0 to 100), and from the bottom edge when the label is at the bottom. Moves the whole row the label stands in, so everything beside it follows. |
+| `cam_label_side` | `10` | Distance from the left or right edge in px (0 to 100) when the label is at a side. Moves the whole row the label stands in. |
 | `cam_label_readout` | `false` | The technical readout at the bottom gets the same style and color as the label. |
 | `cam_label_readout_color` | `own` | `own` (the readout uses the style's own colors) or `label` (the same text color and background as the label). Only relevant together with `cam_label_color`. |
 
@@ -369,6 +438,7 @@ A small label next to the title, by default `CAM 01` (the camera's place in the 
 | Setting | Default | What it does |
 |---|---|---|
 | `control_panel` | `true` | Panel button for camera control (see "Control panel and privacy"). |
+| `panel_button_position` | `top-right` | Placement of the panel button. |
 | `preset_style` | `auto` | `auto`, `buttons` or `dropdown`. |
 | `panel_*` and `privacy_hides_others` | | The look of the panel, see "Panel look". |
 | `privacy_cover` | `black` | Cover while privacy is on: `black`, `blur`, `network`, `stream`, `radar`, `cams`, `clock`, `none`. |
@@ -448,7 +518,7 @@ If a tablet or an old phone stutters: use a grid with fewer cameras, keep the SD
 Check that the WebRTC Camera integration is installed and that the stream name exists in go2rtc.
 
 **The card does not exist ("Custom element doesn't exist")**
-The resource is not added, or the cache must be cleared (Ctrl+F5). Open F12 → Console. It should say `PANOPTES-CARD v1.1.0` when the card is loaded.
+The resource is not added, or the cache must be cleared (Ctrl+F5). Open F12 → Console. It should say `PANOPTES-CARD v1.2.0` when the card is loaded.
 
 **It works at home but not from outside**
 The card uses the WebRTC Camera integration's endpoint through Home Assistant. If Home Assistant itself works from outside (for example over Tailscale), the cameras do too. A direct `server:` address to go2rtc only works where that address can be reached.
@@ -480,6 +550,18 @@ All texts are in the `STRINGS` object, with the keys `label.*`, `help.*` and `o.
 ---
 
 ## Release notes
+
+**1.2.0**
+
+*Placement*
+- Everything on the picture stands in one of nine places and makes room for the rest, so nothing overlaps: title, camera label, HD/SD button, pause button, panel button, button row, readout, camera switch, PTZ arrows and panel elements. New settings: `quality_position`, `carousel_pause_position`, `panel_button_position`, `controls_position` and `readout_position`; `title_position`, `cam_label_pos` and `nav_position` accept all nine places.
+
+*Control panel*
+- Panel elements can run an action on tap (`tap_action`): call a service, toggle, open more info or go to a page. Chosen in the editor under **Action on tap**.
+- An element with an action and no icon of its own uses the icon Home Assistant has for that action (for example the dock icon for `vacuum.return_to_base`).
+- An element no longer needs an entity: with an action that does not use one, it is a plain button with a name and an icon, in the panel or on the picture.
+- Elements on the picture can be placed in nine places (top, middle and bottom on each side and in the centre, `on_picture`), not just in a left or right column. `left` and `right` still work.
+- Elements with an action can look like a row with a small button (default), one button with icon and name (`display: button`) or just a round icon (`display: icon`). The text on the small button can be changed (`button_text`).
 
 **1.1.0**
 

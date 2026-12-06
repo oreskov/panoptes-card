@@ -1,5 +1,5 @@
 /*!
- * Panoptes Card til Home Assistant  (v1.1.0)
+ * Panoptes Card til Home Assistant  (v1.2.0)
  * https://github.com/oreskov/panoptes-card  -  MIT-licens
  *
  * Et kamerakort til go2rtc-streams (erstatter custom:webrtc-camera).
@@ -9,6 +9,7 @@
  * - Ét eller flere kameraer: enkelt, fokus + strip eller gitter, med karrusel og 16 skifteeffekter.
  * - Fuldskærm for hele kortet med kameraskift (pile, miniaturer, swipe, taster).
  * - PTZ-knapper, digital zoom, kamerastyring (privatliv, presets, patrulje, lys) og privatlivsdækning.
+ * - Eget panel pr. kamera med elementer, der kan udføre en handling (tjeneste, skift, mere info, naviger).
  * - Opstartsanimationer, accentfarve, kameramærker og teknisk udlæsning.
  * - Visuel editor på dansk og engelsk (efter HA's sprog).
  *
@@ -23,7 +24,7 @@
 (() => {
     'use strict';
 
-    const VERSION = '1.1.0';
+    const VERSION = '1.2.0';
     /** Frigiver et lærreds pixelhukommelse med det samme (Android WebView venter ellers længe med at rydde op). */
     const freeCv = cv => {
         try { cv.width = 0; cv.height = 0; } catch (e) { /* ignorer */ }
@@ -75,21 +76,72 @@
     const ONOFF_DOM = ['switch', 'input_boolean', 'light', 'fan', 'binary_sensor'];
     /** Lader et element fange al berøring og alt museklik, så intet går videre til det, der ligger bagved. */
     const swallowEvents = el => ['pointerdown', 'pointerup', 'mousedown', 'mouseup', 'touchstart', 'touchend', 'dblclick', 'contextmenu'].forEach(t => el.addEventListener(t, ev => ev.stopPropagation()));
+    /**
+     * Handling ved tryk på et element (tap_action, samme felter som HA's egne kort): perform-action, toggle, more-info eller navigate.
+     * Giver null for 'none', ukendte handlinger og handlinger med ugyldige felter.
+     */
+    const ACTION_KINDS = ['perform-action', 'toggle', 'more-info', 'navigate'];
+    const cleanAction = raw => {
+        if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+        let a = raw.action;
+        if (a === 'call-service' || a === 'service') a = 'perform-action';
+        if (!ACTION_KINDS.includes(a)) return null;
+        const out = {action: a};
+        if (a === 'perform-action') {
+            const svc = raw.perform_action || raw.service;
+            if (typeof svc !== 'string' || !/^[a-z0-9_]+\.[a-z0-9_]+$/.test(svc)) return null;
+            out.perform_action = svc;
+            const plain = o => o && typeof o === 'object' && !Array.isArray(o) && Object.keys(o).length;
+            if (plain(raw.data)) out.data = JSON.parse(JSON.stringify(raw.data));
+            else if (plain(raw.service_data)) out.data = JSON.parse(JSON.stringify(raw.service_data));
+            if (plain(raw.target)) out.target = JSON.parse(JSON.stringify(raw.target));
+        } else if (a === 'navigate') {
+            if (typeof raw.navigation_path !== 'string' || raw.navigation_path.charAt(0) !== '/') return null;
+            out.navigation_path = raw.navigation_path.slice(0, 300);
+        }
+        return out;
+    };
+    /**
+     * Editorens udgave af en handling: som cleanAction, men uden krav om, at den er færdig. HA's handlingsvælger sender fx kun
+     * {action: 'perform-action'}, når man vælger typen, og tjenesten udfyldes først bagefter; ellers ville valget forsvinde igen.
+     * Kortet selv bruger altid den strenge cleanAction.
+     */
+    const draftAction = raw => {
+        if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+        let a = raw.action;
+        if (a === 'call-service' || a === 'service') a = 'perform-action';
+        if (!ACTION_KINDS.includes(a)) return null;
+        const out = {action: a};
+        const plain = o => o && typeof o === 'object' && !Array.isArray(o);
+        if (a === 'perform-action') {
+            const svc = raw.perform_action || raw.service;
+            if (typeof svc === 'string' && svc) out.perform_action = svc.slice(0, 100);
+            const data = plain(raw.data) ? raw.data : raw.service_data;
+            if (plain(data) && Object.keys(data).length) out.data = JSON.parse(JSON.stringify(data));
+            if (plain(raw.target) && Object.keys(raw.target).length) out.target = JSON.parse(JSON.stringify(raw.target));
+        } else if (a === 'navigate') {
+            if (typeof raw.navigation_path === 'string' && raw.navigation_path) out.navigation_path = raw.navigation_path.slice(0, 300);
+        }
+        return out;
+    };
     /** Renser ét element fra indsat tekst: kun kendte nøgler med gyldige værdier overlever. Giver null, hvis det ikke kan bruges. */
     const cleanPanelItem = raw => {
         if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
         const out = {};
+        const act = cleanAction(raw.tap_action);
         if (raw.type === 'privacy') out.type = 'privacy';
         else if (typeof raw.entity === 'string' && ENTITY_RE.test(raw.entity)) out.entity = raw.entity;
-        else return null;
+        else if (!act || act.action === 'toggle' || act.action === 'more-info') return null;   // uden entitet kræves en handling, der ikke bruger den
         if (typeof raw.name === 'string' && raw.name.trim()) out.name = raw.name.trim().slice(0, 40);
         if (typeof raw.icon === 'string' && ICON_RE.test(raw.icon)) out.icon = raw.icon;
         ['color', 'color_on'].forEach(k => { if (typeof raw[k] === 'string' && COLOR_RE.test(raw[k].trim())) out[k] = raw[k].trim(); });
         if (DISPLAYS.includes(raw.display) && raw.display !== 'auto') out.display = raw.display;
         if (raw.in_panel === false) out.in_panel = false;
-        if (raw.on_picture === 'left' || raw.on_picture === 'right') out.on_picture = raw.on_picture;
+        if (picPos(raw.on_picture)) out.on_picture = raw.on_picture;
         if (raw.hide_ptz === true) out.hide_ptz = true;
         if (PIC_SHOWS.includes(raw.pic_show) && out.on_picture) out.pic_show = raw.pic_show;
+        if (act && raw.type !== 'privacy') out.tap_action = act;
+        if (act && raw.type !== 'privacy' && typeof raw.button_text === 'string' && raw.button_text.trim()) out.button_text = raw.button_text.trim().slice(0, 20);
         return out;
     };
     /**
@@ -147,13 +199,56 @@
         }
     };
     const PIC_SHOWS = ['icon', 'value', 'icon_value', 'name_icon_value', 'name'];
-    const DISPLAYS = ['auto', 'toggle', 'chips', 'dropdown', 'slider', 'button', 'value'];
+    /** Placeringer på billedet. De gamle værdier left og right er søjler fra toppen og gælder stadig som top-left og top-right. */
+    const PIC_POS = ['top-left', 'top', 'top-right', 'middle-left', 'center', 'middle-right', 'bottom-left', 'bottom', 'bottom-right'];
+    // PTZ-ringens placering: de gamle navne (left, right) og de ni nye navne (middle-left, middle-right, top-center, bottom-center) forstås begge
+    const ptzPos = v => { const n = ovPos(v); return PTZ_POSITIONS.includes(v) ? v : n === 'middle-left' ? 'left' : n === 'middle-right' ? 'right' : PTZ_POSITIONS.includes(n) ? n : 'right'; };
+    const picPos = v => v === 'left' ? 'top-left' : v === 'right' ? 'top-right' : v === 'top-center' ? 'top' : v === 'bottom-center' ? 'bottom' : PIC_POS.includes(v) ? v : '';
+    const DISPLAYS = ['auto', 'toggle', 'chips', 'dropdown', 'slider', 'button', 'value', 'row', 'icon'];
+    /** Elementer med handling vises som række (med lille knap), samlet knap eller kun ikon. */
+    const ACT_LOOKS = ['auto', 'row', 'button', 'icon'];
+    /** Er elementet en handlingsknap? (valglister og tal-skydere beholder deres egen funktion) */
+    const isActItem = raw => raw.type !== 'privacy' && !!raw.tap_action && !SELECT_DOM.includes(String(raw.entity || '').split('.')[0]) && !NUM_DOM.includes(String(raw.entity || '').split('.')[0]);
+    const NOSTATE = {state: '', attributes: {}};
+    /**
+     * Ikonet, Home Assistant selv har til en handling (fx vacuum.return_to_base), hentes én gang pr. domæne og huskes. Findes det ikke,
+     * eller svarer HA anderledes end forventet, returneres tom streng, og kortet bruger sit neutrale ikon.
+     * Svaret er {resources: {domæne: {handling: {service: 'mdi:…'}}}} (nogle versioner har et ekstra 'services'-led).
+     */
+    const SVC_ICONS = new Map();
+    const svcIcon = (hass, action, onLoad) => {
+        const full = typeof action === 'string' ? action : '';
+        const [dom, svc] = full.split('.');
+        if (!dom || !svc || !hass || typeof hass.callWS !== 'function') return '';
+        let e = SVC_ICONS.get(dom);
+        if (!e) {
+            e = {map: null, cbs: new Set()};
+            SVC_ICONS.set(dom, e);
+            let r;
+            try { r = hass.callWS({type: 'frontend/get_icons', category: 'services', integration: dom}); } catch (x) { r = null; }
+            Promise.resolve(r).then(res => {
+                const d = res && res.resources && res.resources[dom];
+                e.map = (d && typeof d === 'object' && (d.services || d)) || {};
+                if (!d || typeof d !== 'object') setTimeout(() => SVC_ICONS.delete(dom), 30000);   // tomt svar: prøv igen senere
+                e.cbs.forEach(f => { try { f(); } catch (x) { /* ignoreres */ } });
+                e.cbs.clear();
+            }).catch(() => { e.map = {}; setTimeout(() => SVC_ICONS.delete(dom), 30000); });
+        }
+        if (!e.map) { if (onLoad) e.cbs.add(onLoad); return ''; }
+        const v = e.map[svc] && e.map[svc].service;
+        return typeof v === 'string' && /^[\w-]+:[\w-]+$/.test(v) ? v : '';
+    };
+    /** Standardikon til et element med en handling, når der ikke er valgt noget andet */
+    const ACTION_ICON = {toggle: 'mdi:toggle-switch', 'more-info': 'mdi:information-outline', navigate: 'mdi:arrow-right-bold-circle-outline'};
+    const actionIcon = (hass, a, onLoad) => !a ? '' : a.action === 'perform-action' ? svcIcon(hass, a.perform_action, onLoad) : (ACTION_ICON[a.action] || '');
     const DOMAIN_ICON = {switch: 'mdi:toggle-switch', input_boolean: 'mdi:toggle-switch', light: 'mdi:lightbulb', fan: 'mdi:fan', select: 'mdi:format-list-bulleted', input_select: 'mdi:format-list-bulleted', button: 'mdi:gesture-tap-button', input_button: 'mdi:gesture-tap-button', script: 'mdi:script-text', scene: 'mdi:palette', number: 'mdi:ray-vertex', input_number: 'mdi:ray-vertex', sensor: 'mdi:eye', binary_sensor: 'mdi:radiobox-marked'};
     const lightDims = st => { const m = st && st.attributes && st.attributes.supported_color_modes; return Array.isArray(m) && m.some(x => x !== 'onoff'); };
     /** Hvordan et element vises: toggle, light-slider (kontakt + lysstyrke), select (valgknapper eller rullemenu efter preset_style), chips, dropdown, button, slider eller value. */
     const itemDisplay = (it, st) => {
-        const dom = it.entity.split('.')[0];
+        const dom = (it.entity || '').split('.')[0];
         const d = it.display;
+        // Egen handling (eller intet entitet): rækken er en knap, der udfører handlingen. Valglister og skydere beholder deres egen funktion.
+        if (!it.entity || (it.tapAction && !SELECT_DOM.includes(dom) && !NUM_DOM.includes(dom))) return 'action';
         if (d === 'value') return 'value';
         if (TOGGLE_DOM.includes(dom)) {
             if (dom === 'light' && (d === 'slider' || ((d === 'auto' || !d) && lightDims(st)))) return 'light-slider';
@@ -575,7 +670,12 @@
         return m ? m.slice(1, 4).map(x => Math.min(255, +x)) : null;
     };
     const toHex = a => '#' + a.map(x => Math.max(0, Math.min(255, Math.round(+x) || 0)).toString(16).padStart(2, '0')).join('');
-    const CL_POS = ['hidden', 'top-left', 'top-center', 'top-right', 'bottom-left', 'bottom-center', 'bottom-right'];
+    // Alt på billedet står i ét af ni felter. I YAML hedder felterne top-left, top-center, top-right, middle-left, center, middle-right, bottom-left, bottom-center og bottom-right (de ældre navne top, bottom, left og right forstås også)
+    const OV_NAMES = ['top-left', 'top-center', 'top-right', 'middle-left', 'center', 'middle-right', 'bottom-left', 'bottom-center', 'bottom-right'];
+    const ovPos = v => ({'top-center': 'top', 'bottom-center': 'bottom', left: 'middle-left', right: 'middle-right'})[v] || v;
+    const ovOk = v => PIC_POS.includes(ovPos(v));
+    const ovName = p => OV_NAMES[PIC_POS.indexOf(p)] || p;
+    const CL_POS = ['hidden', ...PIC_POS];
     const CL_STYLES = ['pill', 'tab', 'line', 'bar', 'text', 'outline', 'corners', 'glass', 'dot'];
     const CL_COLORS = ['auto', 'white', 'accent', 'custom'];
     // CAM-mærkets placering: ét valg pr. sted (stort kamera, små fliser, fuldskærm). Stilarterne genereres, så de følger valgene.
@@ -585,7 +685,7 @@
         ['f', 'fs', ['.tile.fs']],
     ];
     /** Mærkets placering (standard øverst til venstre). */
-    const clPos = (c, key) => CL_POS.includes(c[key]) ? c[key] : 'top-left';
+    const clPos = (c, key) => ovOk(c[key]) ? ovPos(c[key]) : c[key] === 'hidden' ? 'hidden' : 'top-left';
     const CL_CSS = CL_PLACES.map(([k, , sels]) => CL_POS.slice(1).map(q =>
         sels.map(sl => `ha-card[data-cl${k}="${q}"] ${sl} .camlabel.at-${q}`).join(',\n') + ' { display: inline-block; }').join('\n')).join('\n');
     const READOUT_ITEMS = ['connection', 'resolution', 'fps', 'bitrate', 'clock'];
@@ -1333,23 +1433,51 @@
         }
         .zoom panoptes-player { display: block; width: 100%; height: 100%; }
 
-        .header {
+        /* Alt på billedet ligger i ét gitter med ni felter, så intet kan overlappe: felterne rykker sig ift. hinanden */
+        .ov {
             position: absolute;
-            top: 0; left: 0; right: 0;
-            display: grid;
-            grid-template-columns: 1fr auto 1fr;
-            align-items: center;
-            padding: var(--pn-title-offset, 14px) 12px 0;
+            inset: 0;
             box-sizing: border-box;
+            padding: var(--pn-title-offset, 14px) 10px 8px;
+            display: grid;
+            grid-template-columns: auto minmax(0, 1fr) auto;
+            grid-template-rows: auto minmax(0, 1fr) auto auto auto;
             color: #fff;
-            pointer-events: none;
-            text-shadow: 0 1px 3px rgba(0, 0, 0, 0.7);
             font-size: 14px;
+            text-shadow: 0 1px 3px rgba(0, 0, 0, 0.7);
+            pointer-events: none;
             z-index: 2;
         }
-        .h-left { justify-self: start; display: flex; align-items: center; gap: 8px; }
-        .h-center { justify-self: center; display: flex; align-items: center; gap: 8px; }
-        .h-right { justify-self: end; display: flex; align-items: center; gap: 8px; }
+        .oc { display: flex; flex-direction: column; gap: 8px; min-width: 0; min-height: 0; }
+        .oc-top-left { grid-area: 1 / 1; align-self: start; justify-self: start; align-items: flex-start; }
+        .oc-top { grid-area: 1 / 2; align-self: start; justify-self: center; align-items: center; }
+        .oc-top-right { grid-area: 1 / 3; align-self: start; justify-self: end; align-items: flex-end; }
+        .oc-middle-left { grid-area: 2 / 1; align-self: center; justify-self: start; align-items: flex-start; }
+        .oc-center { grid-area: 2 / 2; align-self: center; justify-self: center; align-items: center; }
+        .oc-middle-right { grid-area: 2 / 3; align-self: center; justify-self: end; align-items: flex-end; }
+        .oc-bottom-left { grid-area: 3 / 1; align-self: end; justify-self: start; align-items: flex-start; flex-direction: column-reverse; }
+        .oc-bottom { grid-area: 3 / 2; align-self: end; justify-self: center; align-items: center; flex-direction: column-reverse; }
+        .oc-bottom-right { grid-area: 3 / 3; align-self: end; justify-self: end; align-items: flex-end; flex-direction: column-reverse; }
+        /* Små ting (titel, mærke, HD/SD, pause, panelknap) står i en række; en tom række fylder intet */
+        .ov-row { order: -1; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: -8px; }
+        .ov-row.has { margin-bottom: 0; }
+        .oc-bottom-left .ov-row, .oc-bottom .ov-row, .oc-bottom-right .ov-row { margin-bottom: 0; margin-top: -8px; }
+        .oc-bottom-left .ov-row.has, .oc-bottom .ov-row.has, .oc-bottom-right .ov-row.has { margin-top: 0; }
+        .oc-top-right .ov-row, .oc-middle-right .ov-row, .oc-bottom-right .ov-row { justify-content: flex-end; }
+        .oc-top .ov-row, .oc-center .ov-row, .oc-bottom .ov-row { justify-content: center; }
+        .ov-row > .camlabel { order: 1; }
+        .ov-row > .title { order: 2; }
+        .ov-row > .car-pause { order: 3; }
+        .ov-row > .cp-btn { order: 4; }
+        .ov-row > .quality { order: 5; }
+        .ov-row > .nav-pill, .ov-row > .nav-side { order: 6; }
+        /* Knaplinjen og udlæsningen står som standard nederst over hele bredden */
+        .ov-lane { display: flex; align-items: center; min-width: 0; }
+        .ov-lane-ro { grid-area: 4 / 1 / 5 / 4; }
+        .ov-lane-ct { grid-area: 5 / 1 / 6 / 4; }
+        .ov-lane > .readout, .ov-lane > .controls { margin-top: 6px; }
+        /* En skjult titel uden status fylder intet */
+        .title.no-name:has(.status:empty) { display: none; }
         /* CAM-mærke: nummeret i accentfarven */
         .camlabel {
             display: none;
@@ -1363,25 +1491,11 @@
             white-space: nowrap;
             text-shadow: none;
             pointer-events: none;
-            position: relative;
-            top: calc(var(--pn-cl-off, 14px) - var(--pn-title-offset, 14px));
         }
-        .h-left .camlabel { left: calc(var(--pn-cl-side, 12px) - 12px); }
-        .h-right .camlabel { left: calc(12px - var(--pn-cl-side, 12px)); }
         .camlabel .cl-n { font-weight: 700; color: var(--pn-intro, #4fd8ff); }
         .camlabel.cl-name { font: 500 14px/1.2 system-ui, -apple-system, "Segoe UI", sans-serif; letter-spacing: 0.01em; color: #fff; }
         .camlabel.cl-name .cl-n { font-weight: 500; color: inherit; }
         .tile.mini:not(.fs) .camlabel.cl-name { font-size: 12px; }
-        .cl-b .camlabel, .cl-bc .camlabel { top: 0; }
-        .cl-bc {
-            position: absolute;
-            left: 0; right: 0;
-            bottom: var(--pn-cl-off, 14px);
-            display: flex;
-            justify-content: center;
-            pointer-events: none;
-            z-index: 2;
-        }
         /* Mærkets stilarter */
         ha-card[data-cst="tab"] .camlabel {
             padding: 4px 16px 4px 9px; border-radius: 0;
@@ -1437,6 +1551,14 @@
         ha-card.ro-st[data-cst="outline"] .readout span:not(:empty) { padding: 2px 7px; border: 1px solid var(--pn-intro, #4fd8ff); border-radius: 6px; }
         ha-card.ro-st[data-cst="glass"] .readout span:not(:empty) { padding: 3px 8px; border-radius: 8px; background: rgba(255, 255, 255, 0.12); border: 1px solid rgba(255, 255, 255, 0.2); -webkit-backdrop-filter: blur(8px); backdrop-filter: blur(8px); }
         ha-card.ro-st[data-cst="tab"] .readout span:not(:empty) { padding: 3px 12px 3px 7px; background: var(--pn-intro, #4fd8ff); color: #04141a; text-shadow: none; clip-path: polygon(0 0, 100% 0, calc(100% - 6px) 100%, 0 100%); }
+        /* Tab-stilen: den skrå kant vender altid mod midten, så formen spejles på højre side af billedet */
+        ha-card[data-cst="tab"] .oc-top-right .camlabel, ha-card[data-cst="tab"] .oc-middle-right .camlabel, ha-card[data-cst="tab"] .oc-bottom-right .camlabel {
+            padding: 4px 9px 4px 16px; clip-path: polygon(0 0, 100% 0, 100% 100%, 8px 100%);
+        }
+        ha-card.ro-st[data-cst="tab"] .ov-lane > .readout .ro-clock:not(:empty),
+        ha-card.ro-st[data-cst="tab"] .oc-top-right .readout span:not(:empty), ha-card.ro-st[data-cst="tab"] .oc-middle-right .readout span:not(:empty), ha-card.ro-st[data-cst="tab"] .oc-bottom-right .readout span:not(:empty) {
+            padding: 3px 7px 3px 12px; clip-path: polygon(0 0, 100% 0, 100% 100%, 6px 100%);
+        }
         ha-card.ro-st[data-cst="corners"] .readout span:not(:empty) {
             --c: var(--pn-intro, #4fd8ff); padding: 4px 9px;
             background:
@@ -1447,34 +1569,11 @@
         }
         ha-card.ro-st[data-cst="dot"] .readout span:not(:empty)::before { content: ""; display: inline-block; width: 5px; height: 5px; margin-right: 6px; border-radius: 50%; vertical-align: 0.05em; background: var(--pn-intro, #4fd8ff); }
         ha-card.ro-st[data-cst="bar"] .readout span:not(:empty) { padding: 1px 0 1px 7px; border-left: 2px solid var(--pn-intro, #4fd8ff); }
-        .cl-b {
-            position: absolute;
-            left: var(--pn-cl-side, 10px); right: var(--pn-cl-side, 10px);
-            bottom: var(--pn-clb, 10px);
-            display: flex;
-            justify-content: space-between;
-            pointer-events: none;
-            z-index: 2;
-        }
-        .tile.mini:not(.fs) .cl-b, .tile.grid:not(.fs) .cl-b { left: 8px; right: 8px; bottom: 8px; }
-        .camlabel.at-bottom-right { margin-left: auto; }
         ${CL_CSS}
         .title { display: inline-flex; align-items: baseline; gap: 8px; }
         .title .name { font-weight: 500; }
         .title .status { opacity: 0.7; font-size: 12px; }
         .title.no-name .name { display: none; }
-        .bottom-title {
-            position: absolute;
-            left: 0; right: 0;
-            bottom: var(--pn-title-offset, 14px);
-            display: flex;
-            justify-content: center;
-            color: #fff;
-            pointer-events: none;
-            text-shadow: 0 1px 3px rgba(0, 0, 0, 0.7);
-            font-size: 14px;
-            z-index: 2;
-        }
         .quality {
             pointer-events: auto;
             cursor: pointer;
@@ -1532,13 +1631,15 @@
         @keyframes pn-spin { to { transform: rotate(360deg); } }
 
         .controls {
-            position: absolute;
-            left: 8px; right: 8px; bottom: 6px;
+            position: relative;
+            order: 2;
             display: flex;
             align-items: center;
             gap: 4px;
-            z-index: 2;
+            pointer-events: auto;
         }
+        .ov-lane > .controls { flex: 1; }
+        .oc .controls .space { display: none; }
         .controls ha-icon, .ring ha-icon {
             color: var(--pn-ptz-color, #fff);
             cursor: pointer;
@@ -1548,22 +1649,14 @@
 
         .ptz {
             --s: var(--pn-ptz-scale, 1);
-            position: absolute;
-            top: 50%;
-            right: 10px;
-            transform: translateY(-50%);
+            position: relative;
+            order: 3;
+            flex: none;
+            pointer-events: auto;
             opacity: var(--pn-ptz-opacity, 0.4);
             transition: opacity 0.3s ease-in-out;
-            z-index: 2;
         }
         .ptz:hover { opacity: 1; }
-        /* Placering: standard er midt til højre. Øverst starter under titelrækken, nederst over knaplinjen. */
-        .ptz.p-left { right: auto; left: 10px; }
-        .ptz.p-center { right: auto; left: 50%; transform: translate(-50%, -50%); }
-        .ptz.p-top, .ptz.p-top-left, .ptz.p-top-right { top: calc(var(--pn-title-offset, 14px) + 38px); transform: none; }
-        .ptz.p-bottom, .ptz.p-bottom-left, .ptz.p-bottom-right { top: auto; bottom: 56px; transform: none; }
-        .ptz.p-top, .ptz.p-bottom { right: auto; left: 50%; transform: translateX(-50%); }
-        .ptz.p-top-left, .ptz.p-bottom-left { right: auto; left: 10px; }
         .ring {
             position: relative;
             width: calc(80px * var(--s));
@@ -1588,9 +1681,8 @@
         .ring .off { opacity: 0.2; pointer-events: none; }
 
         /* Miniaturer og gitterfliser: kun billede og titel (knapper og PTZ kommer i fuldskærm) */
-        .tile.mini:not(.fs) { --pn-title-offset: 8px; --pn-cl-off: 8px; --pn-cl-side: 12px; }
-        .tile.mini:not(.fs) .header { font-size: 12px; padding-left: 8px; padding-right: 8px; }
-        .tile.mini:not(.fs) .bottom-title { font-size: 12px; }
+        .tile.mini:not(.fs) { --pn-title-offset: 8px; --pn-cl-off: 8px; --pn-cl-side: 10px; }
+        .tile.mini:not(.fs) .ov { font-size: 12px; padding-left: 8px; padding-right: 8px; }
         .tile.mini:not(.fs) .spinner { width: 22px; height: 22px; border-width: 2px; }
         .tile.mini:not(.fs) .msg { font-size: 11px; padding: 6px; }
         .tile.mini:not(.fs) .quality, .tile.mini:not(.fs) .controls, .tile.mini:not(.fs) .ptz,
@@ -1649,6 +1741,11 @@
         /* Panelets udseende (panel_open, panel_layout): hvor det åbner, og om rækkerne står som liste eller kompakt gitter */
         .cp.pos-bottom { top: auto; left: 8px; right: 8px; bottom: 8px; width: auto; max-width: none; max-height: calc(100% - 16px); transform: translateY(8px); }
         .cp.pos-bottom.open { transform: none; }
+        /* Panelet åbner ved knappen: er knappen i venstre side eller nederst, åbner panelet dér */
+        @container (min-width: 421px) {
+            .cp.at-left:not(.pos-bottom) { right: auto; left: 10px; }
+            .cp.at-bottom:not(.pos-bottom) { top: auto; bottom: 44px; }
+        }
         @container (max-width: 420px) {
             .cp.pos-under { top: 44px; left: auto; right: 10px; bottom: auto; width: var(--cp-w, 230px); max-width: calc(100% - 20px); max-height: calc(100% - 56px); transform: translateY(-6px); }
             .cp.pos-under.open { transform: none; }
@@ -1661,6 +1758,16 @@
         .cp-row ha-icon { --mdc-icon-size: 20px; opacity: 0.85; }
         .cp-row .lbl { flex: 1; }
         .cp-sub { font-size: 11px; opacity: 0.65; margin-bottom: 5px; }
+        /* Handlingsknap: hele elementet er en knap (samlet knap eller kun ikon) */
+        .cp-actb { width: 100%; box-sizing: border-box; padding: 9px 12px; border: 0; border-radius: 10px; background: rgba(255, 255, 255, 0.12); color: #fff; font: inherit; text-align: left; cursor: pointer; }
+        .cp-actb:hover { background: rgba(255, 255, 255, 0.2); }
+        .cp-actb:active { background: rgba(255, 255, 255, 0.28); }
+        .cp-actb.on { background: rgba(255, 255, 255, 0.18); }
+        .cp-actb .lbl { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+        .cp.icons-only:not(.pos-bottom), .cp.icons-only.pos-under { width: auto; }
+        .cp-icons { display: flex; flex-wrap: wrap; gap: 8px; }
+        .cp-acti { width: 40px; height: 40px; padding: 0; border-radius: 50%; justify-content: center; }
+        .cp.grid .sec-x > .cp-acti { width: auto; height: auto; border-radius: 10px; padding: 10px 6px; }
         .sec-x { display: flex; flex-direction: column; gap: 10px; }
         .tg {
             position: relative;
@@ -1715,9 +1822,11 @@
         .tile.patrolling .ptz, .tile.private .ptz { display: none !important; }
 
         /* Elementer på billedet: to søjler under titelrækken. Lagrækkefølge: video < elementer < kameraskift/knaplinje < topknapper < panel */
-        .pic-items { position: absolute; top: calc(var(--pn-title-offset, 14px) + 34px); left: 10px; right: 10px; bottom: 48px; display: flex; justify-content: space-between; pointer-events: none; z-index: 1; }
-        .pic-items .pc { display: flex; flex-direction: column; gap: 8px; align-items: flex-start; }
-        .pic-items .pc-r { align-items: flex-end; }
+        .pc { order: 4; display: flex; flex-direction: column; gap: 8px; align-items: inherit; pointer-events: none; }
+        .pc.pc-top, .pc.pc-bottom { flex-direction: row; }
+        .pc.pc-top-right, .pc.pc-middle-right, .pc.pc-bottom-right { align-items: flex-end; }
+        .pc.pc-top-left, .pc.pc-middle-left, .pc.pc-bottom-left { align-items: flex-start; }
+        .pc.pc-top, .pc.pc-center, .pc.pc-bottom { align-items: center; }
         .pi { pointer-events: auto; box-sizing: border-box; min-width: 34px; height: 34px; padding: 0; border: 0; border-radius: 17px; display: inline-flex; align-items: center; justify-content: center; gap: 6px;
             background: rgba(0, 0, 0, 0.4); color: var(--ic, #fff); font: inherit; font-size: 13px; opacity: 0.85; cursor: pointer; -webkit-backdrop-filter: blur(4px); backdrop-filter: blur(4px); }
         .pi:hover { opacity: 1; }
@@ -1758,8 +1867,8 @@
 
         /* Teknisk udlæsning */
         .readout {
-            position: absolute;
-            left: 10px; right: 10px; bottom: 10px;
+            order: 1;
+            flex: 1;
             display: flex;
             justify-content: space-between;
             gap: 12px;
@@ -1771,15 +1880,18 @@
             transition: opacity 0.6s ease 0.15s;
             text-shadow: 0 1px 3px rgba(0, 0, 0, 0.8);
             pointer-events: none;
-            z-index: 2;
         }
         .tile.intro .readout { opacity: 0; transition: none; }
+        /* I et felt står udlæsningen sammen og følger feltets side; tomme dele tager ingen plads */
+        .oc .readout { justify-content: flex-start; gap: 6px; }
+        .oc .readout span:empty { display: none; }
+        .oc-top-right .readout, .oc-middle-right .readout, .oc-bottom-right .readout { justify-content: flex-end; }
+        .oc-top .readout, .oc-center .readout, .oc-bottom .readout { justify-content: center; }
         /* Under startanimationen vises kun animationen: knapper, titel, elementer, panel og PTZ toner ind bagefter */
-        .tile.intro .header, .tile.intro .controls, .tile.intro .ptz, .tile.intro .pic-items, .tile.intro .cl-b, .tile.intro .cl-bc, .tile.intro .cp-btn { opacity: 0 !important; pointer-events: none !important; }
-        .tile.intro .header *, .tile.intro .controls *, .tile.intro .ptz *, .tile.intro .pic-items * { pointer-events: none !important; }
-        .tile.intro-reveal .header, .tile.intro-reveal .controls, .tile.intro-reveal .ptz, .tile.intro-reveal .pic-items, .tile.intro-reveal .cl-b, .tile.intro-reveal .cl-bc { animation: pn-ui-in 0.5s ease-out backwards; }
+        .tile.intro .ov-row, .tile.intro .controls, .tile.intro .ptz, .tile.intro .pic-items, .tile.intro .cp-btn { opacity: 0 !important; pointer-events: none !important; }
+        .tile.intro .ov-row *, .tile.intro .controls *, .tile.intro .ptz *, .tile.intro .pic-items * { pointer-events: none !important; }
+        .tile.intro-reveal .ov-row, .tile.intro-reveal .controls, .tile.intro-reveal .ptz, .tile.intro-reveal .pic-items { animation: pn-ui-in 0.5s ease-out backwards; }
         @keyframes pn-ui-in { from { opacity: 0; } }
-        .readout.has-ui { bottom: 38px; }
         .tile.mini:not(.fs) .readout, .tile.grid:not(.fs) .readout { display: none; }
 
         /* Frosset billede ved skift af kamera og kvalitet */
@@ -1804,11 +1916,8 @@
         }
 
         /* Kameraskift i layout Enkelt */
-        .nav { position: absolute; top: 0; left: 0; right: 0; bottom: 0; pointer-events: none; z-index: 3; }
         .nav-btn {
-            position: absolute;
-            top: 50%;
-            transform: translateY(-50%);
+            flex: none;
             width: 36px; height: 36px;
             padding: 0;
             display: grid;
@@ -1822,16 +1931,11 @@
             transition: opacity 0.2s;
             pointer-events: auto;
         }
-        .nav-btn.prev { left: 8px; }
-        .nav-btn.next { right: 8px; }
         ha-card:hover .nav-btn, .nav-btn:focus-visible { opacity: 0.9; }
         @media (pointer: coarse) { .nav-btn { opacity: 0.5; } }
-        .nav-dots { position: absolute; bottom: 12px; left: 50%; transform: translateX(-50%); display: flex; gap: 8px; pointer-events: auto; }
-        .nav-sides .nav-bar { display: contents; }
-        .nav-bottom .nav-bar {
-            position: absolute;
-            bottom: 8px; left: 50%;
-            transform: translateX(-50%);
+        .nav-dots { display: flex; gap: 8px; pointer-events: auto; }
+        .nav-pill {
+            order: 6;
             display: flex;
             align-items: center;
             gap: 6px;
@@ -1840,8 +1944,8 @@
             background: rgba(0, 0, 0, 0.4);
             pointer-events: auto;
         }
-        .nav-bottom .nav-btn { position: static; transform: none; width: 26px; height: 26px; background: none; opacity: 0.9; }
-        .nav-bottom .nav-dots { position: static; transform: none; }
+        .ov-row > .nav-side { order: 6; }
+        .nav-pill .nav-btn { width: 26px; height: 26px; background: none; opacity: 0.9; }
         .nav-dot { width: 9px; height: 9px; padding: 0; border: 0; border-radius: 50%; background: rgba(255, 255, 255, 0.45); cursor: pointer; }
         .nav-dot.on { background: #fff; box-shadow: 0 0 4px rgba(0, 0, 0, 0.6); }
 
@@ -1854,7 +1958,7 @@
         ha-card.fsmode .tile.fs panoptes-player video { object-fit: var(--pn-fit-fs, contain) !important; }
         /* Det frosne billede, mens HD indlæses, følger flisens fyldning. Det tages, før flisen er markeret som fuldskærm, og ville ellers blive stående med kortets almindelige fyldning, til HD tager over. */
         ha-card.fsmode .tile.fs canvas.snap.follow { object-fit: var(--pn-fit-fs, contain) !important; }
-        ha-card.fsmode .nav { display: none; }
+        ha-card.fsmode .nav-pill, ha-card.fsmode .nav-side { display: none; }
 
         /* Kameraskift i fuldskærm */
         .fsnav {
@@ -2010,9 +2114,24 @@
         _build() {
             const o = this.o;
             const titleHtml = `<span class="title${o.titlePos === 'hidden' ? ' no-name' : ''}"><span class="name"></span><span class="status"></span></span>`;
-            const side = {'top-left': 'left', 'top-right': 'right'}[o.titlePos] || 'center';
-            const bottom = o.titlePos === 'bottom-center';
-            const cl = q => o.camLabel ? `<span class="camlabel at-${q}"></span>` : '';
+            // Hvert felt får sin række af små ting: kameramærket står i alle ni felter (kun det valgte vises), resten kun i det valgte felt
+            const cells = {};
+            PIC_POS.forEach(p => { cells[p] = o.camLabel ? `<span class="camlabel at-${p}"></span>` : ''; });
+            cells[o.titlePos === 'hidden' ? 'top' : o.titlePos] += titleHtml;
+            if (this.card._carActive && this.card._carActive() && o.carPause) cells[o.pausePos] += '<button class="car-pause" type="button"><ha-icon icon="mdi:pause"></ha-icon></button>';
+            if (this._hasPanel()) cells[o.panelBtnPos] += '<button class="cp-btn" type="button" aria-label="' + tr('tile.control_panel') + '"><ha-icon icon="mdi:tune-variant"></ha-icon></button>';
+            cells[o.qualityPos] += '<button class="quality" type="button" hidden></button>';
+            if (this.card._navShow) {
+                const prev = `<button class="nav-btn prev" type="button" aria-label="${tr('tile.prev_cam')}"><ha-icon icon="mdi:chevron-left"></ha-icon></button>`;
+                const next = `<button class="nav-btn next" type="button" aria-label="${tr('tile.next_cam')}"><ha-icon icon="mdi:chevron-right"></ha-icon></button>`;
+                if (o.navPos === 'sides') {
+                    cells['middle-left'] += prev.replace('nav-btn', 'nav-btn nav-side');
+                    cells['middle-right'] += next.replace('nav-btn', 'nav-btn nav-side');
+                } else {
+                    const dots = this.card._cams.map((c, i) => `<button class="nav-dot" type="button" data-i="${i}" title="${String(c.name || tr('camera_n', i + 1)).replace(/[&<>"]/g, '')}"></button>`).join('');
+                    cells[o.navPos] += `<div class="nav-pill">${prev}<div class="nav-dots">${dots}</div>${next}</div>`;
+                }
+            }
 
             const el = this.el = document.createElement('div');
             el.className = 'tile single';
@@ -2020,13 +2139,10 @@
                 <div class="player">
                     <div class="zoom"></div>
                     <div class="msg" hidden><div class="spinner"></div><div class="text"></div></div>
-                    <div class="header">
-                        <div class="h-left">${cl('top-left')}${!bottom && side === 'left' ? titleHtml : ''}</div>
-                        <div class="h-center">${cl('top-center')}${!bottom && side === 'center' ? titleHtml : ''}</div>
-                        <div class="h-right">${cl('top-right')}${!bottom && side === 'right' ? titleHtml : ''}${this.card._carActive && this.card._carActive() && o.carPause ? '<button class="car-pause" type="button"><ha-icon icon="mdi:pause"></ha-icon></button>' : ''}${this._hasPanel() ? '<button class="cp-btn" type="button" aria-label="' + tr('tile.control_panel') + '"><ha-icon icon="mdi:tune-variant"></ha-icon></button>' : ''}<button class="quality" type="button" hidden></button></div>
+                    <div class="ov">
+                        ${PIC_POS.map(p => `<div class="oc oc-${p}"><div class="ov-row">${cells[p]}</div></div>`).join('')}
+                        <div class="ov-lane ov-lane-ro"></div><div class="ov-lane ov-lane-ct"></div>
                     </div>
-                    ${bottom ? `<div class="bottom-title">${titleHtml}</div>` : ''}
-                    ${o.camLabel ? `<div class="cl-b">${cl('bottom-left')}${cl('bottom-right')}</div><div class="cl-bc">${cl('bottom-center')}</div>` : ''}
                 </div>`;
             // Nederste mærke ligger over den tekniske udlæsning og knapperne
             // Billedfyldning: kameraets eget valg vinder over kortets (kort og fuldskærm hver for sig)
@@ -2034,11 +2150,11 @@
             // Fuldskærm på en berøringsskærm (telefon, tablet) kan have sit eget valg: kameraets berøringsvalg, kameraets fuldskærmsvalg, kortets berøringsvalg, kortets fuldskærmsvalg
             const touch = !!(window.matchMedia && window.matchMedia('(pointer: coarse)').matches);
             el.style.setProperty('--pn-fit-fs', (touch && this.cam.fitFsTouch) || this.cam.fitFs || (touch && o.fitFsTouch) || o.fitFs);
-            el.style.setProperty('--pn-clb', (o.readout.length ? (o.ui ? 58 : 30) : (o.ui ? 38 : 10)) + 'px');
 
             const q = sel => el.querySelector(sel);
             this.ui = {
                 player: q('.player'),
+                ov: q('.ov'),
                 zoom: q('.zoom'),
                 msg: q('.msg'),
                 spinner: q('.msg .spinner'),
@@ -2083,6 +2199,8 @@
             el.addEventListener('keydown', ev => {
                 if (ev.key === 'Enter' && this.role === 'mini' && !el.classList.contains('fs')) this.card._focusCamera(this.idx);
             });
+
+            this._ovWatch();
 
             if (!this.cam.streams.length) {
                 this.ui.spinner.hidden = true;
@@ -2184,36 +2302,20 @@
             }
 
             if (this.o.privacyKeep) this.el.classList.add('keep-others');
-            // Elementer på billedet: to søjler (venstre og højre) lige under titelrækken
-            if (this._items().some(it => it.onPicture === 'left' || it.onPicture === 'right')) {
-                const pic = document.createElement('div');
-                pic.className = 'pic-items';
-                pic.innerHTML = '<div class="pc pc-l"></div><div class="pc pc-r"></div>';
-                // PTZ-ringen i et af de øverste hjørner: søjlerne starter under den
-                const zp = this.cam.ptz;
-                if (zp && /^top-/.test(zp.pos)) pic.style.top = `calc(var(--pn-title-offset, 14px) + ${34 + 80 * PTZ_SIZES[zp.size] + 8}px)`;
-                player.appendChild(pic);
-                this.ui.pic = pic;
-                swallowEvents(pic);
-                pic.addEventListener('click', ev => {
-                    ev.stopPropagation();
-                    const b = ev.target.closest && ev.target.closest('[data-act]');
-                    if (b) this._cpAct(b.dataset.act, b.dataset.k, b.dataset.v);
-                });
-                // Antallet pr. søjle afhænger af højden: ændres den, tegnes søjlerne og panelet igen (overskydende elementer går til panelet)
-                if (window.ResizeObserver) {
-                    const ro = new ResizeObserver(() => {
-                        cancelAnimationFrame(this._picRAF);
-                        this._picRAF = requestAnimationFrame(() => {
-                            if (this._picCap() === this._cpCap) return;
-                            this._cpSig = null;
-                            this._cpObjs = null;
-                            this.refreshControl();
-                        });
+            // Elementer på billedet står i stakke i de ni felter, efter de andre ting i feltet
+            if (this._items().some(it => picPos(it.onPicture))) {
+                PIC_POS.forEach(p => {
+                    const st = document.createElement('div');
+                    st.className = `pc pic-items pc-${p}`;
+                    this.ui.ov.querySelector('.oc-' + p).appendChild(st);
+                    swallowEvents(st);
+                    st.addEventListener('click', ev => {
+                        ev.stopPropagation();
+                        const b = ev.target.closest && ev.target.closest('[data-act]');
+                        if (b) this._cpAct(b.dataset.act, b.dataset.k, b.dataset.v);
                     });
-                    ro.observe(player);
-                    this.cleanups.push(() => { ro.disconnect(); cancelAnimationFrame(this._picRAF); });
-                }
+                });
+                this.ui.pic = this.ui.ov;
             }
 
             this._cpSig = null;
@@ -2236,6 +2338,8 @@
             if (o.panelWidth !== 230) st.setProperty('--cp-w', o.panelWidth + 'px');
             if (o.panelColorOn) this.el.style.setProperty('--cp-on', o.panelColorOn);
             if (o.panelLayout === 'grid') cp.classList.add('grid');
+            if (/left$/.test(o.panelBtnPos)) cp.classList.add('at-left');
+            if (/^bottom/.test(o.panelBtnPos)) cp.classList.add('at-bottom');
             if (o.panelOpen === 'bottom') cp.classList.add('pos-bottom');
             else if (o.panelOpen === 'under_button') cp.classList.add('pos-under');
             if (o.privacyKeep) {
@@ -2244,22 +2348,143 @@
         }
 
         /**
-         * Hvor mange elementer der er plads til i hver søjle på billedet. Søjlerne starter under titelrækken og må aldrig nå
-         * PTZ-ringen eller kameraskift-pilene midt i siderne; uden dem må de ned til knaplinjen i bunden.
+         * Gitteret: ringe, der skifter størrelse (HD/SD-knappen, der dukker op, udlæsningen, PTZ-ringen), får felterne til at rykke sig.
+         * Rækken af små ting i et felt fylder intet, når den er tom. Her holdes også styr på, hvor mange af panelets elementer
+         * der er plads til i hvert felt.
          */
-        _picCap() {
-            const h = this.ui.player ? this.ui.player.clientHeight : 0;
-            if (!h) return 99;
-            const o = this.o;
-            const ptz = this.cam.ptz;
-            // Midt til højre/venstre spærrer midten; i et hjørne tager ringen plads i den ende; øverst, nederst og midt ligger mellem søjlerne
-            const midBlocked = (!!ptz && (ptz.pos === 'right' || ptz.pos === 'left')) || (o.nav && o.navPos === 'sides' && this.card._cams.length > 1);
-            const corner = !!ptz && /^(top|bottom)-/.test(ptz.pos) ? 80 * PTZ_SIZES[ptz.size] + 8 : 0;
-            const top = (parseFloat(getComputedStyle(this.ui.player).getPropertyValue('--pn-title-offset')) || 14) + 34;
-            const half = !!ptz && (ptz.pos === 'right' || ptz.pos === 'left') ? 40 * PTZ_SIZES[ptz.size] : 40;
-            const room = midBlocked ? h / 2 - half - top - 8 : h - top - 56 - corner;
-            return Math.max(0, Math.floor((room + 8) / 42));
+        _ovWatch() {
+            const ov = this.ui.ov;
+            const sync = () => {
+                const cs = getComputedStyle(ov);
+                const T = parseFloat(cs.paddingTop) || 0;
+                const offV = parseFloat(cs.getPropertyValue('--pn-cl-off'));
+                const side = parseFloat(cs.getPropertyValue('--pn-cl-side'));
+                ov.querySelectorAll('.ov-row').forEach(r => {
+                    r.classList.toggle('has', r.offsetHeight > 0);
+                    // Mærkets egen afstand fra kanten flytter hele den række, mærket står i (så alt i rækken følger med)
+                    const lab = r.querySelector('.camlabel');
+                    const on = !!lab && lab.offsetWidth > 0;
+                    const cell = r.parentNode.className;
+                    const top = /oc-top/.test(cell), bot = /oc-bottom/.test(cell);
+                    r.style.marginTop = on && top && offV === offV ? Math.max(-T, offV - T) + 'px' : '';
+                    r.style.marginBottom = on && bot && offV === offV ? Math.max(0, offV - T) + 'px' : '';
+                    const dh = on && side === side ? Math.max(-10, side - 10) : 0;
+                    r.style.marginLeft = /left$/.test(cell) && dh ? dh + 'px' : '';
+                    r.style.marginRight = /right$/.test(cell) && dh ? dh + 'px' : '';
+                });
+                // Midterfelterne holdes midt på billedet, så længe der er plads: sidernes bredde og rækkernes højde er ikke ens, og uden dette
+                // ville fx titlen i midten stå skævt, når PTZ-ringen gør den ene side bredere
+                const cols = cs.gridTemplateColumns.split(' ').map(parseFloat);
+                const rows = cs.gridTemplateRows.split(' ').map(parseFloat);
+                const shift = {};
+                if (cols.length === 3 && cols.every(n => n === n)) {
+                    const sx = (cols[2] - cols[0]) / 2;
+                    ['top', 'center', 'bottom'].forEach(p => {
+                        const k = Math.max(0, (cols[1] - ov.querySelector('.oc-' + p).offsetWidth) / 2);
+                        shift[p] = [Math.max(-k, Math.min(k, sx)), 0];
+                    });
+                }
+                if (rows.length >= 3 && rows.every(n => n === n)) {
+                    const sy = ov.clientHeight / 2 - (T + rows[0] + rows[1] / 2);
+                    ['middle-left', 'center', 'middle-right'].forEach(p => {
+                        const k = Math.max(0, (rows[1] - ov.querySelector('.oc-' + p).offsetHeight) / 2);
+                        shift[p] = [(shift[p] || [0])[0], Math.max(-k, Math.min(k, sy))];
+                    });
+                }
+                PIC_POS.forEach(p => {
+                    const v = shift[p];
+                    ov.querySelector('.oc-' + p).style.transform = v && (Math.abs(v[0]) > 0.5 || Math.abs(v[1]) > 0.5) ? `translate(${Math.round(v[0])}px, ${Math.round(v[1])}px)` : '';
+                });
+                if (!this.ui.pic) return;
+                cancelAnimationFrame(this._picRAF);
+                this._picRAF = requestAnimationFrame(() => {
+                    if (this._picKey(this._picGeo()) === this._cpCap) return;
+                    this._cpSig = null;
+                    this._cpObjs = null;
+                    this.refreshControl();
+                });
+            };
+            this._ovSync = sync;
+            if (!window.ResizeObserver) { sync(); return; }
+            let rq = 0;
+            const ro = new ResizeObserver(() => { cancelAnimationFrame(rq); rq = requestAnimationFrame(sync); });
+            this.cleanups.push(() => cancelAnimationFrame(rq));
+            ro.observe(this.ui.player);
+            ov.querySelectorAll('.ov-row, .ov-lane, .oc').forEach(n => ro.observe(n));
+            this._ovRO = ro;
+            this.cleanups.push(() => { ro.disconnect(); cancelAnimationFrame(this._picRAF); });
         }
+
+        /**
+         * Pladsen til panelets elementer i hvert felt. Højden af det, der allerede står i feltet (titel, mærke, knapper, PTZ-ring,
+         * knaplinje, udlæsning), måles; elementerne lægges til én ad gangen, rundt om de ni felter, så længe de tre rækker i gitteret
+         * stadig kan være i billedet. Det, der ikke er plads til, går til panelet.
+         */
+        _picGeo() {
+            const geo = {caps: {}};
+            const player = this.ui.player;
+            const ov = this.ui.ov;
+            const H = player ? player.clientHeight : 0;
+            const W = player ? player.clientWidth : 0;
+            if (!H || !ov) {
+                PIC_POS.forEach(p => { geo.caps[p] = 99; });
+                return geo;
+            }
+            const cs = getComputedStyle(ov);
+            const px = v => parseFloat(v) || 0;
+            const padT = px(cs.paddingTop);
+            const padB = px(cs.paddingBottom);
+            const padL = px(cs.paddingLeft);
+            const padR = px(cs.paddingRight);
+            // Knaplinje og udlæsning (standard nederst) tager højde fra bunden
+            let bottomY = H - padB;
+            ov.querySelectorAll('.ov-lane').forEach(l => { if (l.offsetHeight > 0) bottomY = Math.min(bottomY, l.offsetTop); });
+            const availH = bottomY - padT;
+            const base = {};
+            const baseW = {};
+            const want = {};
+            PIC_POS.forEach(p => {
+                const kids = Array.from(ov.querySelector('.oc-' + p).children).filter(n => !n.classList.contains('pc') && n.offsetHeight > 0);
+                base[p] = kids.reduce((a, n) => a + n.offsetHeight, 0) + 8 * Math.max(0, kids.length - 1);
+                baseW[p] = kids.reduce((a, n) => Math.max(a, n.offsetWidth), 0);
+                want[p] = 0;
+            });
+            this._items().forEach(it => { const p = picPos(it.onPicture); if (p) want[p]++; });
+            const caps = {};
+            PIC_POS.forEach(p => { caps[p] = 0; });
+            const rowOf = p => /^top/.test(p) ? 0 : /^bottom/.test(p) ? 2 : 1;
+            const stackH = (p, n) => n < 1 ? 0 : (p === 'top' || p === 'bottom') ? 34 : n * 34 + (n - 1) * 8;
+            const cellH = p => base[p] + (caps[p] > 0 ? (base[p] > 0 ? 8 : 0) + stackH(p, caps[p]) : 0);
+            const total = () => {
+                const rows = [0, 0, 0];
+                PIC_POS.forEach(p => { rows[rowOf(p)] = Math.max(rows[rowOf(p)], cellH(p)); });
+                return rows[0] + rows[1] + rows[2];
+            };
+            // Bredden til vandrette rækker (øverst og nederst i midten): det, der er tilbage mellem de to sider
+            const sideW = side => ['top-', 'middle-', 'bottom-'].reduce((a, k) => Math.max(a, baseW[k + side], want[k + side] > 0 ? 34 : 0), 0);
+            const rowFit = Math.max(0, Math.floor((W - padL - padR - sideW('left') - sideW('right') - 16 + 8) / 42));
+            let progress = true;
+            while (progress) {
+                progress = false;
+                for (const p of PIC_POS) {
+                    if (caps[p] >= want[p]) continue;
+                    if ((p === 'top' || p === 'bottom') && caps[p] >= rowFit) continue;
+                    caps[p]++;
+                    if (total() <= availH) progress = true;
+                    else caps[p]--;
+                }
+            }
+            geo.caps = caps;
+            return geo;
+        }
+
+        /** Kort tekst, der ændrer sig, når pladsen ændrer sig (så panelet og elementerne tegnes igen). */
+        _picKey(geo) {
+            return PIC_POS.map(p => geo.caps[p]).join(',');
+        }
+
+        /** Gitteret placerer selv stakkene; der er intet at sætte. */
+        _picApply() {}
 
         /**
          * Elementerne i kameraets panel. Hvert element har et id (bruges i panelets knapper), en entitet og en visning.
@@ -2292,8 +2517,13 @@
         _cpAct(act, key, val) {
             const h = this.card._hass;
             const it = this._items().find(i => i.id === key);
-            const id = it && it.entity;
-            if (!h || !id) return;
+            if (!h || !it) return;
+            if (act === 'tap') {
+                this._runAction(it);
+                return;
+            }
+            const id = it.entity;
+            if (!id) return;
             const dom = id.split('.')[0];
             if (act === 'toggle' && TOGGLE_DOM.includes(dom)) h.callService(dom, 'toggle', {entity_id: id});
             else if (act === 'opt' && SELECT_DOM.includes(dom)) h.callService(dom, 'select_option', {entity_id: id, option: val});
@@ -2309,6 +2539,25 @@
             }
         }
 
+        /** Udfører et elements handling (tap_action). Kalder kun det, der er valgt; fejl ender i konsollen og stopper ikke kortet. */
+        _runAction(it) {
+            const h = this.card._hass;
+            const a = it.tapAction;
+            if (!h || !a) return;
+            const done = r => { if (r && typeof r.catch === 'function') r.catch(e => console.warn('panoptes-card: handlingen fejlede', e)); };
+            if (a.action === 'perform-action') {
+                const [dom, svc] = a.perform_action.split('.');
+                done(h.callService(dom, svc, Object.assign({}, a.data), a.target ? JSON.parse(JSON.stringify(a.target)) : undefined));
+            } else if (a.action === 'toggle' && it.entity) {
+                done(h.callService('homeassistant', 'toggle', {entity_id: it.entity}));
+            } else if (a.action === 'more-info' && it.entity) {
+                this.el.dispatchEvent(new CustomEvent('hass-more-info', {bubbles: true, composed: true, detail: {entityId: it.entity}}));
+            } else if (a.action === 'navigate') {
+                history.pushState(null, '', a.navigation_path);
+                window.dispatchEvent(new CustomEvent('location-changed', {detail: {replace: false}}));
+            }
+        }
+
         /** Opdaterer panel og dækning ud fra entiteternes tilstand (kun når noget er ændret). */
         refreshControl() {
             if (this._cpDrag) return;   // en skyder trækkes lige nu: panelet tegnes ikke om under fingeren
@@ -2316,14 +2565,16 @@
             const c = this.cam.control || {};
             const h = this.card._hass;
             // Kameraets privatlivsfelt følges altid, også når kontakten ikke er lagt i panelet
-            const ents = items.map(it => it.entity);
+            const ents = items.map(it => it.entity).filter(Boolean);
             if (c.privacy && !ents.includes(c.privacy)) ents.push(c.privacy);
-            if (!ents.length || !h) return;
+            if ((!ents.length && !items.length) || !h) return;
             // HA udskifter kun en entitets tilstandsobjekt, når noget i den ændrer sig. Er alle objekterne de samme som sidst, er der intet at gøre.
             const objs = ents.map(e => h.states[e] || null);
             if (this._cpObjs && this._cpObjs.length === objs.length && objs.every((o, i) => o === this._cpObjs[i])) return;
             this._cpObjs = objs;
-            const cap = this._picCap();
+            const geo = this._picGeo();
+            const caps = geo.caps;
+            const cap = this._picKey(geo);
             const sig = cap + '#' + objs.map(st => st ? st.state + '|' + ((st.attributes && st.attributes.options) || []).join(',') + '|' + ((st.attributes && (st.attributes.brightness || st.attributes.unit_of_measurement)) || '') : '-').join(';');
             if (sig === this._cpSig) return;
             this._cpSig = sig;
@@ -2332,14 +2583,21 @@
             const isOn = it => { const st = h.states[it.entity]; return !!st && st.state === 'on'; };
             const pst = c.privacy && h.states[c.privacy];
             const priv = !!pst && pst.state === 'on';
-            const ptzOff = items.some(it => it.hidePtz && ONOFF_DOM.includes(it.entity.split('.')[0]) && isOn(it));
+            const ptzOff = items.some(it => it.hidePtz && it.entity && ONOFF_DOM.includes(it.entity.split('.')[0]) && isOn(it));
             this.el.classList.toggle('private', priv);
             this.el.classList.toggle('patrolling', ptzOff);
             if (priv) this._fxStart();
             else this._fxStop();
 
-            const nameOf = (it, st) => it.name || (st.attributes && st.attributes.friendly_name) || it.entity;
-            const iconOf = (it, st) => it.icon || (st.attributes && st.attributes.icon) || DOMAIN_ICON[it.entity.split('.')[0]] || 'mdi:circle-outline';
+            const nameOf = (it, st) => it.name || (st.attributes && st.attributes.friendly_name) || it.entity || '';
+            const reload = () => { this._cpSig = null; this._cpObjs = null; this.refreshControl(); };
+            const iconOf = (it, st) => {
+                if (it.icon) return it.icon;
+                const dom = (it.entity || '').split('.')[0];
+                const byAct = it.tapAction && !SELECT_DOM.includes(dom) && !NUM_DOM.includes(dom) ? actionIcon(h, it.tapAction, reload) : '';
+                return (!it.entity && byAct) || (st.attributes && st.attributes.icon) || byAct || DOMAIN_ICON[dom] || (it.entity ? 'mdi:circle-outline' : 'mdi:gesture-tap');
+            };
+            const stOf = it => it.entity ? h.states[it.entity] : NOSTATE;
             const styleOf = it => {
                 const v = [];
                 if (it.color) v.push('--ic:' + it.color);
@@ -2383,6 +2641,15 @@
             };
             const render = (it, st) => {
                 const kind = itemDisplay(it, st);
+                if (kind === 'action') {
+                    const on = isOn(it) && it.custom ? ' on' : '';
+                    const nm = esc(nameOf(it, st));
+                    const ic = `<ha-icon icon="${esc(iconOf(it, st))}"></ha-icon>`;
+                    // Samlet knap og kun ikon: hele elementet er knappen
+                    if (it.display === 'button') return `<button class="cp-row cp-actb${on}" type="button" data-act="tap" data-k="${it.id}"${styleOf(it)}>${ic}<span class="lbl">${nm}</span></button>`;
+                    if (it.display === 'icon') return `<button class="cp-row cp-actb cp-acti${on}" type="button" data-act="tap" data-k="${it.id}" aria-label="${nm}" title="${nm}"${styleOf(it)}>${ic}</button>`;
+                    return `<div class="cp-row${on}"${styleOf(it)}>${ic}<span class="lbl">${nm}</span><button class="chip" type="button" data-act="tap" data-k="${it.id}">${esc(it.btnText || tr('tile.cp.press'))}</button></div>`;
+                }
                 if (kind === 'toggle') return row(it, st, isOn(it));
                 if (kind === 'light-slider') return row(it, st, isOn(it)) + dimSlider(it, st);
                 if (kind === 'select' || kind === 'chips' || kind === 'dropdown') return chips(it, st, kind);
@@ -2395,23 +2662,25 @@
             // Elementer på billedet: kontakter og trykknapper styres direkte, alt andet vises som aflæsning. Er søjlen fuld, går resten til panelet.
             const overflow = new Set();
             if (this.ui.pic) {
-                const cols = {left: [], right: []};
+                const cols = {};
+                PIC_POS.forEach(p => { cols[p] = []; });
                 items.forEach(it => {
-                    if (it.onPicture !== 'left' && it.onPicture !== 'right') return;
-                    if (!h.states[it.entity]) return;
-                    if (cols[it.onPicture].length < cap) cols[it.onPicture].push(it);
+                    const pp = picPos(it.onPicture);
+                    if (!pp) return;
+                    if (!stOf(it)) return;
+                    if (cols[pp].length < caps[pp]) cols[pp].push(it);
                     else overflow.add(it.id);
                 });
                 const pic = it => {
-                    const st = h.states[it.entity];
+                    const st = stOf(it);
                     const kind = itemDisplay(it, st);
                     const nm = esc(nameOf(it, st));
                     const ic = `<ha-icon icon="${esc(iconOf(it, st))}"></ha-icon>`;
                     const cls = 'pi' + (it.type === 'privacy' ? ' pi-priv' : '');
-                    const act = kind === 'toggle' || kind === 'light-slider' ? 'toggle' : kind === 'button' ? 'press' : '';
+                    const act = kind === 'action' ? 'tap' : kind === 'toggle' || kind === 'light-slider' ? 'toggle' : kind === 'button' ? 'press' : '';
                     // Hvad der vises: standard er kun ikon på kontakter og knapper, og ikon + værdi på aflæsninger
                     const mode = it.picShow === 'auto' || !it.picShow ? (act ? 'icon' : 'icon_value') : it.picShow;
-                    const val = kind === 'button' ? '' : kind === 'slider' ? parseFloat(st.state) + unitOf(st) : stateTxt(st);
+                    const val = kind === 'button' || kind === 'action' ? '' : kind === 'slider' ? parseFloat(st.state) + unitOf(st) : stateTxt(st);
                     let showIcon = mode !== 'value' && mode !== 'name';
                     const showName = mode === 'name' || mode === 'name_icon_value';
                     const showVal = !!val && (mode === 'value' || mode === 'icon_value' || mode === 'name_icon_value');
@@ -2419,13 +2688,13 @@
                     const inner = (showIcon ? ic : '') + (showName ? `<span class="pn">${nm}</span>` : '') + (showVal ? `<span class="pv">${esc(val)}</span>` : '');
                     const txt = showName || showVal ? ' pi-txt' : '';
                     if (act) {
-                        const on = isOn(it);
+                        const on = it.entity ? isOn(it) : false;
                         return `<button class="${cls}${txt}${on ? ' on' : ''}" type="button" data-act="${act}" data-k="${it.id}"${act === 'toggle' ? ` aria-pressed="${on}"` : ''} aria-label="${nm}" title="${nm}"${styleOf(it)}>${inner}</button>`;
                     }
                     return `<div class="pi pi-val" title="${nm}"${styleOf(it)}>${inner}</div>`;
                 };
-                this.ui.pic.querySelector('.pc-l').innerHTML = cols.left.map(pic).join('');
-                this.ui.pic.querySelector('.pc-r').innerHTML = cols.right.map(pic).join('');
+                PIC_POS.forEach(p => { this.ui.pic.querySelector('.pc-' + p).innerHTML = cols[p].map(pic).join(''); });
+                this._picApply(geo);
             }
 
             // Panelet: privatliv står øverst, uden for den del, der skjules, når privatliv er slået til
@@ -2437,13 +2706,22 @@
             if (!this.ui.cp) return;
             let html = '';
             let more = '';
+            // I liste-opbygningen står ikonknapper, der følger efter hinanden, ved siden af hinanden i én række
+            let icons = '';
+            let nIcon = 0;
+            let nOther = 0;
+            const flush = () => { if (icons) more += `<div class="cp-icons">${icons}</div>`; icons = ''; };
             for (const it of panelItems) {
-                const st = h.states[it.entity];
+                const st = stOf(it);
                 if (!st) continue;
                 const part = render(it, st);
-                if (it.type === 'privacy') html += part;
-                else more += part;
+                if (it.type === 'privacy') { html += part; nOther++; }
+                else if (this.o.panelLayout !== 'grid' && it.display === 'icon' && itemDisplay(it, st) === 'action') { icons += part; nIcon++; }
+                else { flush(); more += part; nOther++; }
             }
+            flush();
+            // Består panelet kun af ikonknapper, er det ikke bredere end de skal være
+            this.ui.cp.classList.toggle('icons-only', nIcon > 0 && !nOther);
             if (more) html += `<div class="sec-x">${more}</div>`;
             this.ui.cp.classList.toggle('private', priv);
             this.ui.cp.innerHTML = html || '<div class="cp-sub">' + tr('tile.cp.none') + '</div>';
@@ -2562,9 +2840,9 @@
         _buildReadout() {
             const items = this.o.readout;
             const el = document.createElement('div');
-            el.className = 'readout' + (this.o.ui ? ' has-ui' : '');
+            el.className = 'readout';
             el.innerHTML = '<span class="ro-tech"></span><span class="ro-clock"></span>';
-            this.ui.player.appendChild(el);
+            this._ovHost(this.o.readoutPos, '.ov-lane-ro').appendChild(el);
             const tech = el.querySelector('.ro-tech');
             const clock = el.querySelector('.ro-clock');
             const last = {t: 0, frames: 0, bytes: 0};
@@ -2650,6 +2928,7 @@
             if (this.fsIcon) this.fsIcon.icon = on ? 'mdi:fullscreen-exit' : 'mdi:fullscreen';
             if (!on && !this.big && this.resetZoom) this.resetZoom();
             this.syncQuality();
+            if (this._ovSync) this._ovSync();
         }
 
         destroy() {
@@ -2680,6 +2959,7 @@
             this.role = role;
             this.el.classList.remove('single', 'main', 'mini', 'grid');
             this.el.classList.add(role);
+            if (this._ovSync) requestAnimationFrame(() => this._ovSync && this._ovSync());
             this._syncControls();
             if (this._fx && this._fx.sync) this._fx.sync();
             if (this._roTick) this._roTick();
@@ -3316,11 +3596,16 @@
 
         /* ---------- Egne knapper ---------- */
 
+        /** Feltet (eller standardbåndet nederst), hvor en ting står. */
+        _ovHost(pos, lane) {
+            return pos === 'auto' ? this.ui.ov.querySelector(lane) : this.ui.ov.querySelector('.oc-' + pos);
+        }
+
         _buildControls() {
             const player = this.ui.player;
             const video = this.player.video;
 
-            player.insertAdjacentHTML('beforeend', `
+            this._ovHost(this.o.controlsPos, '.ov-lane-ct').insertAdjacentHTML('beforeend', `
                 <div class="controls">
                     <ha-icon class="fullscreen" icon="mdi:fullscreen"></ha-icon>
                     <ha-icon class="screenshot" icon="mdi:camera"></ha-icon>
@@ -3427,7 +3712,7 @@
             let vars = `--pn-ptz-opacity: ${ptz.opacity}`;
             if (ptz.size !== 'medium') vars += `; --pn-ptz-scale: ${PTZ_SIZES[ptz.size]}`;
             if (ptz.color) vars += `; --pn-ptz-color: ${ptz.color}`;
-            this.ui.player.insertAdjacentHTML('beforeend',
+            this._ovHost(ovPos(ptz.pos), null).insertAdjacentHTML('beforeend',
                 `<div class="ptz p-${ptz.pos}" style="${vars}"><div class="ring s-${ptz.style}">${icons}</div></div>`);
 
             const [domain, service] = ptz.service.split('.', 2);
@@ -3674,9 +3959,9 @@
                 camLabel: c.cam_label === true,
                 camLabelStyle: CL_STYLES.includes(c.cam_label_style) ? c.cam_label_style : 'pill',
                 camLabelText: c.cam_label_text === 'name' ? 'name' : 'number',
-                camLabelOffset: Number.isFinite(parseFloat(c.cam_label_offset)) ? clamp(parseFloat(c.cam_label_offset), 0, 100) : 14,
+                camLabelOffset: Number.isFinite(parseFloat(c.cam_label_offset)) ? clamp(parseFloat(c.cam_label_offset), 0, 100) : null,
                 camLabelReadout: c.cam_label_readout === true,
-                camLabelSide: Number.isFinite(parseFloat(c.cam_label_side)) && parseFloat(c.cam_label_side) !== 12 ? clamp(parseFloat(c.cam_label_side), 0, 100) : null,
+                camLabelSide: Number.isFinite(parseFloat(c.cam_label_side)) && parseFloat(c.cam_label_side) !== 10 ? clamp(parseFloat(c.cam_label_side), 0, 100) : null,
                 camLabelReadoutColor: c.cam_label_readout_color === 'label' ? 'label' : 'own',
                 camLabelColor: CL_COLORS.includes(c.cam_label_color) ? c.cam_label_color : 'auto',
                 camLabelTextCss: this._labelColor(c),
@@ -3686,7 +3971,12 @@
                     fs: clPos(c, 'cam_label_pos_fs'),
                 },
                 hidePip: c.ui === 'none' || ((c.ui !== false && c.ui !== 'browser') && (c.pip === 'off' || c.pip === 'own')),   // browserens egen PiP-knap skjules
-                titlePos: ['top-left', 'top-center', 'top-right', 'bottom-center', 'hidden'].includes(c.title_position) ? c.title_position : 'top-center',
+                titlePos: c.title_position === 'hidden' ? 'hidden' : ovOk(c.title_position) ? ovPos(c.title_position) : 'top',
+                qualityPos: ovOk(c.quality_position) ? ovPos(c.quality_position) : 'top-right',
+                pausePos: ovOk(c.carousel_pause_position) ? ovPos(c.carousel_pause_position) : 'top-right',
+                panelBtnPos: ovOk(c.panel_button_position) ? ovPos(c.panel_button_position) : 'top-right',
+                controlsPos: ovOk(c.controls_position) ? ovPos(c.controls_position) : 'auto',
+                readoutPos: ovOk(c.readout_position) ? ovPos(c.readout_position) : 'auto',
                 titleOffset: Number.isFinite(parseFloat(c.title_offset)) ? clamp(parseFloat(c.title_offset), 0, 100) : 14,
                 server: c.server || '',
                 mode: c.mode || (c.mse === false ? 'webrtc' : c.webrtc === false ? 'mse' : ''),
@@ -3724,7 +4014,7 @@
                 privacySmall: c.privacy_cover_small !== false,
                 privacyQuality: PRIVACY_QUALITY.includes(c.privacy_cover_quality) ? c.privacy_cover_quality : 'normal',
                 privacyCover: PRIVACY_COVERS.includes(c.privacy_cover) ? c.privacy_cover : 'black',
-                navPos: c.nav_position === 'sides' ? 'sides' : 'bottom',
+                navPos: c.nav_position === 'sides' ? 'sides' : ovOk(c.nav_position) ? ovPos(c.nav_position) : 'bottom',
                 introColor: this._accentColor(c),
                 introSpeed: INTRO_SPEED[c.intro_speed] || 1,
                 debug: c.debug === true,
@@ -3775,17 +4065,20 @@
                 if (!raw || typeof raw !== 'object') return;
                 const type = raw.type === 'privacy' ? 'privacy' : 'entity';
                 const entity = (typeof raw.entity === 'string' && ENTITY_RE.test(raw.entity)) ? raw.entity : '';
-                if (type === 'entity' && !entity) return;
+                const tapAction = type === 'privacy' ? null : cleanAction(raw.tap_action);
+                // Uden entitet kræves en handling, der ikke selv bruger entiteten
+                if (type === 'entity' && !entity && (!tapAction || tapAction.action === 'toggle' || tapAction.action === 'more-info')) return;
                 out.push({
-                    id: 'i' + n, type, custom: true, entity,
+                    id: 'i' + n, type, custom: true, entity, tapAction,
                     name: typeof raw.name === 'string' ? raw.name.trim().slice(0, 40) : '',
                     icon: (typeof raw.icon === 'string' && ICON_RE.test(raw.icon)) ? raw.icon : '',
                     color: col(raw.color), colorOn: col(raw.color_on),
                     display: DISPLAYS.includes(raw.display) ? raw.display : 'auto',
                     inPanel: raw.in_panel !== false,
-                    onPicture: ['left', 'right'].includes(raw.on_picture) ? raw.on_picture : 'none',
+                    onPicture: picPos(raw.on_picture) || 'none',
                     hidePtz: raw.hide_ptz === true,
                     picShow: PIC_SHOWS.includes(raw.pic_show) ? raw.pic_show : 'auto',
+                    btnText: tapAction && typeof raw.button_text === 'string' ? raw.button_text.trim().slice(0, 20) : '',
                 });
             });
             return out;
@@ -3805,7 +4098,7 @@
                 service: ptz.service, data, opacity: op >= 0 && op <= 1 ? op : 0.4,
                 style: PTZ_STYLES.includes(ptz.style) ? ptz.style : 'ring',
                 size: PTZ_SIZES[ptz.size] ? ptz.size : 'medium',
-                pos: PTZ_POSITIONS.includes(ptz.pos) ? ptz.pos : 'right',
+                pos: ptzPos(ptz.pos),
                 color: ptz.color === 'accent' ? 'var(--primary-color, #03a9f4)' : custom,
             };
         }
@@ -3915,25 +4208,20 @@
             this._multi = multi;
             if (!(this._sel >= 0 && this._sel < this._cams.length)) this._sel = 0;
             const nav = !multi && o.layout === 'single' && this._cams.length > 1 && o.nav;
+            this._navShow = nav;
 
             root.innerHTML = `
                 <style>${CARD_CSS}</style>
                 <ha-card class="card${o.camLabelReadout ? ' ro-st' : ''}${multi ? ' multi' : ''}${o.radius !== null ? ' has-radius' : ''}${o.privacySmall ? ' fx-small' : ''}"
                     data-cst="${o.camLabelStyle}"${o.camLabelTextCss ? ` data-clc="${o.camLabelColor}"` : ''} data-rol="${o.camLabelReadoutColor}" data-clb="${o.camLabelPos.big}" data-cls="${o.camLabelPos.small}" data-clf="${o.camLabelPos.fs}"
-                    style="--pn-ar: ${o.ar}; --pn-title-offset: ${o.titleOffset}px; --pn-cl-off: ${o.camLabelOffset}px;${o.camLabelSide !== null ? ` --pn-cl-side: ${o.camLabelSide}px;` : ''}${o.camLabelTextCss ? ` --pn-clt: ${o.camLabelTextCss};` : ''} --pn-gap: ${o.gap}px; --pn-intro: ${o.introColor}${o.radius !== null ? `; --pn-radius: ${o.radius}px` : ''}">
+                    style="--pn-ar: ${o.ar}; --pn-title-offset: ${o.titleOffset}px; ${o.camLabelOffset !== null ? ` --pn-cl-off: ${o.camLabelOffset}px;` : ''}${o.camLabelSide !== null ? ` --pn-cl-side: ${o.camLabelSide}px;` : ''}${o.camLabelTextCss ? ` --pn-clt: ${o.camLabelTextCss};` : ''} --pn-gap: ${o.gap}px; --pn-intro: ${o.introColor}${o.radius !== null ? `; --pn-radius: ${o.radius}px` : ''}">
                     <div class="wall"></div>
                     ${this._carActive() ? '<div class="car-bar"><i></i></div>' : ''}
                     ${this._fsNavHtml()}
-                    ${nav ? `<div class="nav nav-${o.navPos}"><div class="nav-bar">
-                        <button class="nav-btn prev" type="button" aria-label="${tr('tile.prev_cam')}"><ha-icon icon="mdi:chevron-left"></ha-icon></button>
-                        <div class="nav-dots">${this._cams.map((c, i) => `<button class="nav-dot" type="button" data-i="${i}" title="${String(c.name || tr('camera_n', i + 1)).replace(/[&<>"]/g, '')}"></button>`).join('')}</div>
-                        <button class="nav-btn next" type="button" aria-label="${tr('tile.next_cam')}"><ha-icon icon="mdi:chevron-right"></ha-icon></button>
-                    </div></div>` : ''}
                 </ha-card>`;
             this._wall = root.querySelector('.wall');
             this._fsOn = false;
             this._wireFs(root);
-            if (nav) this._wireNav(root);
 
             const cams = multi ? this._cams : [this._cams[this._sel]];
             this._tiles = cams.map((cam, i) => {
@@ -3941,6 +4229,7 @@
                 this._wall.appendChild(t.el);
                 return t;
             });
+            if (nav) this._wireNav(root);
 
             this._layoutKey = '';
             this._layout();
@@ -4323,12 +4612,18 @@
 
         _wireNav(root) {
             const step = d => this._selectCamera(this._sel + d, false, d);
-            root.querySelector('.nav-btn.prev').addEventListener('click', () => step(-1));
-            root.querySelector('.nav-btn.next').addEventListener('click', () => step(1));
-            root.querySelectorAll('.nav-dot').forEach(b => b.addEventListener('click', () => {
-                const i = parseInt(b.dataset.i, 10);
-                this._selectCamera(i, false, i > this._sel ? 1 : -1);
-            }));
+            // Pilene og prikkerne står i flisens felter (og flisen skiftes ved kameraskift), så der lyttes på hele kortet
+            if (!root._navWired) {
+                root._navWired = true;
+                root.addEventListener('click', ev => {
+                    const b = ev.target.closest && ev.target.closest('.nav-btn, .nav-dot');
+                    if (!b) return;
+                    if (b.classList.contains('nav-dot')) {
+                        const i = parseInt(b.dataset.i, 10);
+                        this._selectCamera(i, false, i > this._sel ? 1 : -1);
+                    } else step(b.classList.contains('prev') ? -1 : 1);
+                });
+            }
             this._markNav();
 
             // Swipe på touch (ikke mens der er zoomet ind, så panorering ikke forstyrres)
@@ -4526,7 +4821,7 @@
         'label.fullscreen_nav': 'Switch camera in fullscreen',
         'label.fullscreen_nav_modes': 'How to switch in fullscreen',
         'label.nav_position': 'Position of camera switching',
-        'help.nav_position': 'Where the buttons for switching camera sit on the card',
+        'help.nav_position': 'Where the buttons for switching camera sit on the picture. At the sides puts one arrow on each side; the other places gather arrows and dots in one pill.',
         'label.corner_radius': 'Corner radius (px)',
         'label.readout': 'Technical readout',
         'label.auto_quality': 'HD only on the large camera',
@@ -4551,6 +4846,27 @@
         'label.intro_speed': 'Speed',
         'help.intro_speed': 'Speed of the opening animation',
         'label.title_position': 'Title position',
+        'help.title_position': 'Where the name and status stand. Anything in the same place stands after each other, so nothing overlaps.',
+        'label.quality_position': 'HD/SD button position',
+        'help.quality_position': 'Where the HD/SD button sits. Everything on the picture shares nine places and makes room for each other.',
+        'label.carousel_pause_position': 'Pause button position',
+        'help.carousel_pause_position': 'Where the carousel pause button sits on the picture.',
+        'label.panel_button_position': 'Panel button position',
+        'help.panel_button_position': 'Where the button that opens the control panel sits on the picture.',
+        'label.controls_position': 'Button row position',
+        'help.controls_position': 'Fullscreen, snapshot, picture-in-picture and sound. Default is the bottom, over the full width. Choose a place to gather the buttons there.',
+        'label.readout_position': 'Readout position',
+        'help.readout_position': 'The technical readout. Default is the bottom, over the full width, above the button row.',
+        'o.ov.top-left': 'Top left',
+        'o.ov.top-center': 'Top centre',
+        'o.ov.top-right': 'Top right',
+        'o.ov.middle-left': 'Middle left',
+        'o.ov.center': 'Centre',
+        'o.ov.middle-right': 'Middle right',
+        'o.ov.bottom-left': 'Bottom left',
+        'o.ov.bottom-center': 'Bottom centre',
+        'o.ov.bottom-right': 'Bottom right',
+        'o.ov.auto': 'Bottom, full width (default)',
         'label.title_offset': 'Title distance from the edge (px)',
         'group.layout.lay': 'Layout and spacing',
         'group.layout.switch': 'Switching camera',
@@ -4630,14 +4946,22 @@
         'o.panel_mode.extra': 'Standard + mine',
         'o.panel_mode.custom': 'Only mine',
         'label.el_entity': 'Entity',
-        'help.el_entity': 'Any entity. The card chooses how to show it from its type, and you can change that below.',
+        'help.el_entity': 'Any entity. The card chooses how to show it from its type, and you can change that below. Can be left empty if you choose an action that does not use it.',
+        'label.el_action': 'Action on tap',
+        'help.el_action': 'Empty keeps the automatic behaviour for the entity. Without an entity, choose an action that does not need one (perform action or navigate). Lists and sliders keep their own function.',
         'label.el_name': 'Name',
         'help.el_name': "Empty uses the entity's own name.",
         'label.el_icon': 'Icon',
-        'help.el_icon': "Empty uses the entity's own icon or one that fits its type.",
+        'help.el_icon': "Empty uses the entity's own icon, the icon Home Assistant has for the chosen action, or one that fits its type.",
         'label.el_display': 'Shown as',
         'help.el_display': 'Automatic picks the best fit. A light with brightness gets a slider.',
         'o.el_display.auto': 'Automatic',
+        'o.el_display.act_auto': 'Row with button (default)',
+        'o.el_display.row': 'Row with button',
+        'o.el_display.button': 'One button',
+        'o.el_display.icon': 'Icon only',
+        'label.el_button_text': 'Button text',
+        'help.el_button_text': 'The text on the small button in the row. Empty says "Press".',
         'o.el_display.toggle': 'Switch',
         'o.el_display.slider': 'Slider',
         'o.el_display.value': 'Reading only',
@@ -4653,10 +4977,17 @@
         'o.el_color.custom': 'Own colour',
         'label.el_in_panel': 'Show in the panel',
         'label.el_on_picture': 'Show on the picture',
-        'help.el_on_picture': 'Left or right column on the large camera and in fullscreen.',
+        'help.el_on_picture': 'Where on the large camera and in fullscreen. Elements in the same place stand together and keep clear of the PTZ arrows, the title and the buttons.',
         'o.el_on_picture.none': 'Not on the picture',
-        'o.el_on_picture.left': 'Left column',
-        'o.el_on_picture.right': 'Right column',
+        'o.el_on_picture.top-left': 'Top left',
+        'o.el_on_picture.top': 'Top',
+        'o.el_on_picture.top-right': 'Top right',
+        'o.el_on_picture.middle-left': 'Middle left',
+        'o.el_on_picture.center': 'Center',
+        'o.el_on_picture.middle-right': 'Middle right',
+        'o.el_on_picture.bottom-left': 'Bottom left',
+        'o.el_on_picture.bottom': 'Bottom',
+        'o.el_on_picture.bottom-right': 'Bottom right',
         'label.el_pic_show': 'What shows on the picture',
         'help.el_pic_show': 'Standard: only the icon on switches and buttons, icon and value on read-outs. Name and value can be added or the icon left out.',
         'o.el_pic_show.auto': 'Standard',
@@ -4696,7 +5027,7 @@
         'o.ptz_size.medium': 'Medium',
         'o.ptz_size.large': 'Large',
         'label.ptz_pos': 'Placement',
-        'help.ptz_pos': 'Top starts below the name row, bottom sits above the button row.',
+        'help.ptz_pos': 'Anything else in the same place makes room for the ring, so nothing overlaps.',
         'o.ptz_pos.top-left': 'Top left',
         'o.ptz_pos.top': 'Top',
         'o.ptz_pos.top-right': 'Top right',
@@ -4732,12 +5063,12 @@
         'help.cam_label': 'A small label such as CAM 01, based on the camera\'s position in the list. You can write your own text per camera under Cameras. Off by default.',
         'help.cam_label_style': 'Pill is the dark rounded background. Filled tab uses the accent colour. Line and Bar are clean and minimal. Outline is a thin frame, Corners are small corner brackets, Glass is translucent and blurred, and Dot is a small accent dot before the text. Text only has no background. Default is Pill.',
         'help.cam_label_text': 'Choose the camera name if the label should replace the title. You can then hide the title under Title position. A custom text per camera (under Cameras) always wins.',
-        'help.cam_label_offset': 'Distance from the edge at the top and at the bottom centre, like the title distance. Default is 14 px.',
-        'help.cam_label_side': 'Distance from the left and right edge when the label sits in a corner. Default is 12 px.',
+        'help.cam_label_offset': 'Distance from the top edge (and from the bottom edge for a label at the bottom). Moves the whole row the label stands in, so everything in it follows. By default it follows the title distance.',
+        'help.cam_label_side': 'Distance from the left or right edge when the label sits at the side. Moves the whole row the label stands in. Default is 10 px, like everything else.',
         'help.cam_label_color': 'Follows the style means the style chooses itself (e.g. dark text on the filled tab). Choose White, the accent colour or a custom colour to override. With the accent colour or a custom colour the filled tab gets a dark background.',
         'help.cam_label_readout_color': 'Own style uses the style\'s own colours (e.g. an accent tab with dark text). Like the label uses the label\'s text colour and background. It only matters if you have chosen a text colour for the label.',
         'help.cam_label_readout': 'The technical readout at the bottom (connection, resolution, time and so on) gets the same style and colour as the label.',
-        'help.cam_label_pos': 'At the top the label sits next to the title. At the bottom it sits above the technical readout. Choose Hidden to leave it out here. Default is top left.',
+        'help.cam_label_pos': 'Anything in the same place stands after each other, so nothing overlaps. Choose Hidden to leave it out here. Default is top left.',
         'help.cam_label_pos_small': 'Applies to the thumbnails in Focus + strip and the tiles in the grid. Space is tight there, so Hidden can be a good idea.',
         'help.cam_label_pos_fs': 'Applies to the camera while the card is in fullscreen.',
         'help.url': 'E.g. hoveddor_hd',
@@ -4977,7 +5308,7 @@
         'label.fullscreen_nav': 'Skift kamera i fuldskærm',
         'label.fullscreen_nav_modes': 'Sådan skifter man i fuldskærm',
         'label.nav_position': 'Placering af kameraskift',
-        'help.nav_position': 'Hvor knapperne til at skifte kamera sidder på kortet',
+        'help.nav_position': 'Hvor knapperne til at skifte kamera står på billedet. I siderne sætter én pil i hver side; de andre felter samler pile og prikker i én pille.',
         'label.corner_radius': 'Hjørneradius (px)',
         'label.readout': 'Teknisk udlæsning',
         'label.auto_quality': 'HD kun på det store kamera',
@@ -5002,6 +5333,27 @@
         'label.intro_speed': 'Hastighed',
         'help.intro_speed': 'Hastigheden på åbningsanimationen',
         'label.title_position': 'Titlens placering',
+        'help.title_position': 'Hvor navnet og status står. Alt på samme plads står efter hinanden, så intet overlapper.',
+        'label.quality_position': 'Placering af HD/SD-knappen',
+        'help.quality_position': 'Hvor HD/SD-knappen står. Alt på billedet deler ni felter og gør plads til hinanden.',
+        'label.carousel_pause_position': 'Placering af pauseknappen',
+        'help.carousel_pause_position': 'Hvor karrusellens pauseknap står på billedet.',
+        'label.panel_button_position': 'Placering af panelknappen',
+        'help.panel_button_position': 'Hvor knappen, der åbner kontrolpanelet, står på billedet.',
+        'label.controls_position': 'Placering af knaplinjen',
+        'help.controls_position': 'Fuldskærm, foto, billede-i-billede og lyd. Standard er nederst over hele bredden. Vælg et felt for at samle knapperne dér.',
+        'label.readout_position': 'Placering af udlæsningen',
+        'help.readout_position': 'Den tekniske udlæsning. Standard er nederst over hele bredden, over knaplinjen.',
+        'o.ov.top-left': 'Øverst til venstre',
+        'o.ov.top-center': 'Øverst i midten',
+        'o.ov.top-right': 'Øverst til højre',
+        'o.ov.middle-left': 'Midt til venstre',
+        'o.ov.center': 'Midt i billedet',
+        'o.ov.middle-right': 'Midt til højre',
+        'o.ov.bottom-left': 'Nederst til venstre',
+        'o.ov.bottom-center': 'Nederst i midten',
+        'o.ov.bottom-right': 'Nederst til højre',
+        'o.ov.auto': 'Nederst over hele bredden (standard)',
         'label.title_offset': 'Titlens afstand fra kanten (px)',
         'group.layout.lay': 'Layout og mellemrum',
         'group.layout.switch': 'Kameraskift',
@@ -5081,14 +5433,22 @@
         'o.panel_mode.extra': 'Standard + mine',
         'o.panel_mode.custom': 'Kun mine',
         'label.el_entity': 'Entitet',
-        'help.el_entity': 'Enhver entitet. Kortet vælger visningen ud fra typen, og du kan ændre den nedenfor.',
+        'help.el_entity': 'Enhver entitet. Kortet vælger visningen ud fra typen, og du kan ændre den nedenfor. Kan stå tom, hvis du vælger en handling, der ikke bruger den.',
+        'label.el_action': 'Handling ved tryk',
+        'help.el_action': 'Tomt beholder den automatiske funktion for entiteten. Uden entitet vælges en handling, der ikke kræver en (udfør handling eller naviger). Lister og skydere beholder deres egen funktion.',
         'label.el_name': 'Navn',
         'help.el_name': 'Tomt bruger entitetens eget navn.',
         'label.el_icon': 'Ikon',
-        'help.el_icon': 'Tomt bruger entitetens eget ikon eller et, der passer til typen.',
+        'help.el_icon': 'Tomt bruger entitetens eget ikon, det ikon Home Assistant har til den valgte handling, eller et, der passer til typen.',
         'label.el_display': 'Vises som',
         'help.el_display': 'Automatisk vælger det, der passer bedst. Et lys med lysstyrke får en skyder.',
         'o.el_display.auto': 'Automatisk',
+        'o.el_display.act_auto': 'Række med knap (standard)',
+        'o.el_display.row': 'Række med knap',
+        'o.el_display.button': 'Samlet knap',
+        'o.el_display.icon': 'Kun ikon',
+        'label.el_button_text': 'Knaptekst',
+        'help.el_button_text': 'Teksten på den lille knap i rækken. Tomt skriver "Tryk".',
         'o.el_display.toggle': 'Kontakt',
         'o.el_display.slider': 'Skyder',
         'o.el_display.value': 'Kun aflæsning',
@@ -5104,10 +5464,17 @@
         'o.el_color.custom': 'Egen farve',
         'label.el_in_panel': 'Vis i panelet',
         'label.el_on_picture': 'Vis på billedet',
-        'help.el_on_picture': 'Venstre eller højre søjle på det store kamera og i fuldskærm.',
+        'help.el_on_picture': 'Hvor på det store kamera og i fuldskærm. Elementer samme sted står sammen og holder afstand til PTZ-pilene, titlen og knapperne.',
         'o.el_on_picture.none': 'Ikke på billedet',
-        'o.el_on_picture.left': 'Venstre søjle',
-        'o.el_on_picture.right': 'Højre søjle',
+        'o.el_on_picture.top-left': 'Øverst til venstre',
+        'o.el_on_picture.top': 'Øverst',
+        'o.el_on_picture.top-right': 'Øverst til højre',
+        'o.el_on_picture.middle-left': 'Midt til venstre',
+        'o.el_on_picture.center': 'Midten',
+        'o.el_on_picture.middle-right': 'Midt til højre',
+        'o.el_on_picture.bottom-left': 'Nederst til venstre',
+        'o.el_on_picture.bottom': 'Nederst',
+        'o.el_on_picture.bottom-right': 'Nederst til højre',
         'label.el_pic_show': 'Hvad der vises på billedet',
         'help.el_pic_show': 'Standard: kun ikon på kontakter og knapper, ikon og værdi på aflæsninger. Navn og status kan lægges til, eller ikonet kan udelades.',
         'o.el_pic_show.auto': 'Standard',
@@ -5147,7 +5514,7 @@
         'o.ptz_size.medium': 'Mellem',
         'o.ptz_size.large': 'Stor',
         'label.ptz_pos': 'Placering',
-        'help.ptz_pos': 'Øverst starter under navnerækken, nederst ligger over knaplinjen.',
+        'help.ptz_pos': 'Alt andet på samme plads gør plads til ringen, så intet overlapper.',
         'o.ptz_pos.top-left': 'Øverst til venstre',
         'o.ptz_pos.top': 'Øverst',
         'o.ptz_pos.top-right': 'Øverst til højre',
@@ -5183,12 +5550,12 @@
         'help.cam_label': 'Lille mærke som CAM 01 ud fra kameraets plads i listen. Du kan skrive en egen tekst pr. kamera under Kameraer. Standard er slået fra.',
         'help.cam_label_style': 'Pille er den mørke afrundede baggrund. Fyldt fane bruger accentfarven. Linje og Streg er stilrene. Kontur er en tynd ramme, Hjørner er små hjørnebeslag, Glas er halvgennemsigtigt og sløret, og Prik er en lille accentprik foran teksten. Kun tekst har ingen baggrund. Standard er Pille.',
         'help.cam_label_text': 'Vælg kameraets navn, hvis mærket skal erstatte titlen. Så kan du skjule titlen under Titlens placering. En egen tekst pr. kamera (under Kameraer) vinder altid.',
-        'help.cam_label_offset': 'Afstand fra kanten øverst og nederst i midten, som titlens afstand. Standard er 14 px.',
-        'help.cam_label_side': 'Afstand fra venstre og højre kant, når mærket står i et hjørne. Standard er 12 px.',
+        'help.cam_label_offset': 'Afstand fra øverste kant (og fra nederste kant, når mærket står nederst). Flytter hele den række, mærket står i, så alt i den følger med. Som standard følger det titlens afstand.',
+        'help.cam_label_side': 'Afstand fra venstre eller højre kant, når mærket står i siden. Flytter hele den række, mærket står i. Standard er 10 px, som alt andet.',
         'help.cam_label_color': 'Følger stilen betyder, at stilen selv vælger (fx mørk tekst på den fyldte fane). Vælg Hvid, accentfarven eller en egen farve for at overstyre. Med accentfarve eller egen farve får den fyldte fane en mørk baggrund.',
         'help.cam_label_readout_color': 'Egen stil bruger stilens egne farver (fx accentfane med mørk tekst). Som mærket bruger mærkets tekstfarve og baggrund. Det har kun betydning, hvis du har valgt en tekstfarve til mærket.',
         'help.cam_label_readout': 'Den tekniske udlæsning nederst (forbindelse, opløsning, tid m.m.) får samme stil og farve som mærket.',
-        'help.cam_label_pos': 'Øverst står mærket ved siden af titlen. Nederst står det over den tekniske udlæsning. Vælg Skjult for at undvære det her. Standard er øverst til venstre.',
+        'help.cam_label_pos': 'Alt på samme plads står efter hinanden, så intet overlapper. Vælg Skjult for at undvære det her. Standard er øverst til venstre.',
         'help.cam_label_pos_small': 'Gælder miniaturerne i Fokus + strip og fliserne i gitteret. Her er der trangt, så Skjult kan være en god idé.',
         'help.cam_label_pos_fs': 'Gælder kameraet, mens kortet er i fuldskærm.',
         'help.url': 'Fx hoveddor_hd',
@@ -5509,7 +5876,7 @@
             s.push(fxSelect(layout));
             s.push(bool('camera_nav'));
             s.push(sel('nav_position', [
-                {value: 'bottom', label: tr('o.nav_position.bottom')},
+                ...OV_OPTIONS().map(o => o.value === 'bottom-center' ? {value: 'bottom', label: tr('o.nav_position.bottom')} : o),
                 {value: 'sides', label: tr('o.nav_position.sides')},
             ]));
         }
@@ -5525,6 +5892,7 @@
                 ]));
                 s.push(bool('carousel_bar'));
                 s.push(bool('carousel_pause'));
+                s.push(sel('carousel_pause_position', OV_OPTIONS()));
                 s.push(bool('fullscreen_carousel'));
             }
         }
@@ -5561,6 +5929,7 @@
                 ]));
                 s.push(bool('carousel_bar'));
                 s.push(bool('carousel_pause'));
+                s.push(sel('carousel_pause_position', OV_OPTIONS()));
                 s.push(bool('fullscreen_carousel'));
             }
         }
@@ -5601,15 +5970,9 @@
         return s;
     };
 
-    const CL_OPTIONS = () => [
-        {value: 'top-left', label: tr('o.cam_label_pos.top-left')},
-        {value: 'top-center', label: tr('o.cam_label_pos.top-center')},
-        {value: 'top-right', label: tr('o.cam_label_pos.top-right')},
-        {value: 'bottom-left', label: tr('o.cam_label_pos.bottom-left')},
-        {value: 'bottom-center', label: tr('o.cam_label_pos.bottom-center')},
-        {value: 'bottom-right', label: tr('o.cam_label_pos.bottom-right')},
-        {value: 'hidden', label: tr('o.cam_label_pos.hidden')},
-    ];
+    // De ni felter på billedet (samme valg til alt, der kan placeres)
+    const OV_OPTIONS = () => OV_NAMES.map(v => ({value: v, label: tr('o.ov.' + v)}));
+    const CL_OPTIONS = () => [...OV_OPTIONS(), {value: 'hidden', label: tr('o.cam_label_pos.hidden')}];
 
     // Udseende: accentfarven først (bruges overalt), derefter CAM-mærket og titlen. Egen farve og mærkets valg vises kun, når de giver mening.
     const lookSchema = (color, label, lcolor, lro, arCustom) => [
@@ -5650,14 +6013,9 @@
                 {value: 'label', label: tr('o.cam_label_readout_color.label')},
             ])] : []),
         ] : []),
-        sel('title_position', [
-            {value: 'top-left', label: tr('o.title_position.top-left')},
-            {value: 'top-center', label: tr('o.title_position.top-center')},
-            {value: 'top-right', label: tr('o.title_position.top-right')},
-            {value: 'bottom-center', label: tr('o.title_position.bottom-center')},
-            {value: 'hidden', label: tr('o.title_position.hidden')},
-        ]),
+        sel('title_position', [...OV_OPTIONS(), {value: 'hidden', label: tr('o.title_position.hidden')}]),
         {name: 'title_offset', selector: {number: {min: 0, max: 100, step: 1, mode: 'slider', unit_of_measurement: 'px'}}},
+        sel('quality_position', OV_OPTIONS()),
         {name: 'corner_radius', selector: {number: {min: 0, max: 32, step: 1, mode: 'slider', unit_of_measurement: 'px'}}},
         sel('aspect_ratio', [
             ...AR_PRESETS.map(v => ({value: v, label: v})),
@@ -5674,10 +6032,12 @@
             {value: 'bitrate', label: tr('o.readout.bitrate')},
             {value: 'clock', label: tr('o.readout.clock')},
         ]}}},
+        sel('readout_position', [{value: 'auto', label: tr('o.ov.auto')}, ...OV_OPTIONS()]),
     ];
 
     const PANEL_SCHEMA = (colorOn = 'accent') => [
         bool('control_panel'),
+        sel('panel_button_position', OV_OPTIONS()),
         sel('preset_style', [
             {value: 'auto', label: tr('o.preset_style.auto')},
             {value: 'buttons', label: tr('o.preset_style.buttons')},
@@ -5725,6 +6085,7 @@
             {value: 'none', label: tr('o.ui.none')},
         ]),
         // Billede-i-billede-knappen hører til kortets egne knapper
+        ...(uiMode === 'own' ? [sel('controls_position', [{value: 'auto', label: tr('o.ov.auto')}, ...OV_OPTIONS()])] : []),
         ...(uiMode === 'own' ? [sel('pip', [
             {value: 'auto', label: tr('o.pip.auto')},
             {value: 'always', label: tr('o.pip.always')},
@@ -5762,30 +6123,31 @@
     ];
     const PTZ_TOGGLE = [bool('enabled')];
     /* Egne elementer i panelet (editoren): hvilke visninger der kan vælges for entitetens type */
-    const EL_DISPLAYS = dom => dom === 'light' ? ['auto', 'toggle', 'slider', 'value'] : SELECT_DOM.includes(dom) ? ['auto', 'chips', 'dropdown', 'value'] : ['auto', 'value'];
+    const EL_DISPLAYS = (dom, act) => act ? ACT_LOOKS : dom === 'light' ? ['auto', 'toggle', 'slider', 'value'] : SELECT_DOM.includes(dom) ? ['auto', 'chips', 'dropdown', 'value'] : ['auto', 'value'];
     const EL_SWATCH = [79, 216, 255];
     const PANEL_MODE_SCHEMA = () => [sel('panel_mode', [
         {value: 'default', label: tr('o.panel_mode.default')},
         {value: 'extra', label: tr('o.panel_mode.extra')},
         {value: 'custom', label: tr('o.panel_mode.custom')},
     ])];
-    const ITEM_SCHEMA = raw => {
+    const ITEM_SCHEMA = (raw, aic) => {
         const priv = raw.type === 'privacy';
         const dom = (typeof raw.entity === 'string' ? raw.entity : '').split('.')[0];
         const out = [];
-        if (!priv) out.push({name: 'el_entity', selector: {entity: {}}});
-        out.push({name: 'el_name', selector: {text: {}}}, {name: 'el_icon', selector: {icon: {}}});
-        if (!priv && dom) out.push(sel('el_display', EL_DISPLAYS(dom).map(v => ({value: v, label: tr('o.el_display.' + v)}))));
+        if (!priv) out.push({name: 'el_entity', selector: {entity: {}}}, {name: 'el_action', selector: {ui_action: {actions: ACTION_KINDS}}});
+        out.push({name: 'el_name', selector: {text: {}}}, {name: 'el_icon', selector: {icon: aic ? {placeholder: aic} : {}}});
+        const act = isActItem(raw);
+        if (!priv && (dom || act)) out.push(sel('el_display', EL_DISPLAYS(dom, act).map(v => ({value: v, label: tr('o.el_display.' + (act && v === 'auto' ? 'act_auto' : v))}))));
+        if (act && (!raw.display || raw.display === 'auto' || raw.display === 'row')) out.push({name: 'el_button_text', selector: {text: {}}});
         out.push(sel('el_color', [{value: 'default', label: tr('o.el_color.default')}, {value: 'custom', label: tr('o.el_color.custom')}]));
         if (raw.color) out.push({name: 'el_color_custom', selector: {color_rgb: {}}});
         out.push(sel('el_color_on', [{value: 'default', label: tr('o.el_color.default')}, {value: 'custom', label: tr('o.el_color.custom')}]));
         if (raw.color_on) out.push({name: 'el_color_on_custom', selector: {color_rgb: {}}});
         out.push(bool('el_in_panel'), sel('el_on_picture', [
             {value: 'none', label: tr('o.el_on_picture.none')},
-            {value: 'left', label: tr('o.el_on_picture.left')},
-            {value: 'right', label: tr('o.el_on_picture.right')},
+            ...PIC_POS.map(v => ({value: v, label: tr('o.el_on_picture.' + v)})),
         ]));
-        if (raw.on_picture === 'left' || raw.on_picture === 'right') out.push(sel('el_pic_show', [
+        if (picPos(raw.on_picture)) out.push(sel('el_pic_show', [
             {value: 'auto', label: tr('o.el_pic_show.auto')},
             {value: 'icon', label: tr('o.el_pic_show.icon')},
             {value: 'value', label: tr('o.el_pic_show.value')},
@@ -5808,12 +6170,14 @@
     ];
 
     /** Standardværdier. En indstilling skrives kun i YAML, hvis den afviger fra dem. */
+    // Felter, der vælger et af de ni felter på billedet (gamle navne læses som de nye)
+    const POS_FIELDS = ['title_position', 'nav_position', 'quality_position', 'carousel_pause_position', 'panel_button_position', 'controls_position', 'readout_position'];
     const FIELD_DEF = {
         layout: 'auto', strip: 'auto', grid_columns: undefined, gap: 8, auto_quality: true, animations: true,
         intro: 'focus', intro_speed: 'normal',
         panel_open: 'auto', panel_layout: 'list', panel_bg: 'glass', panel_opacity: 0.82, panel_radius: 14, panel_width: 230, panel_color_on: 'accent', panel_color_on_custom: '', privacy_hides_others: true,
         video_fit_fs_touch: 'follow',
-        accent_color: 'primary', accent_color_custom: '', cam_label: false, cam_label_style: 'pill', cam_label_text: 'number', cam_label_pos: 'top-left', cam_label_pos_small: 'top-left', cam_label_pos_fs: 'top-left', cam_label_offset: 14, cam_label_side: 12, cam_label_color: 'auto', cam_label_color_custom: '', cam_label_readout: false, cam_label_readout_color: 'own', corner_radius: 12, readout: ['connection', 'resolution', 'clock'], camera_nav: true, nav_position: 'bottom', switch_effect: 'soft', carousel: false, carousel_interval: 10, carousel_bar: true, carousel_pause: true, fullscreen_carousel: true, fullscreen_nav: true, fullscreen_nav_modes: ['arrows', 'swipe', 'keys'], title_position: 'top-center', title_offset: 14, aspect_ratio: '16/9', aspect_ratio_custom: '', video_fit: 'contain', video_fit_fs: 'contain',
+        accent_color: 'primary', accent_color_custom: '', cam_label: false, cam_label_style: 'pill', cam_label_text: 'number', cam_label_pos: 'top-left', cam_label_pos_small: 'top-left', cam_label_pos_fs: 'top-left', cam_label_offset: 14, cam_label_side: 10, cam_label_color: 'auto', cam_label_color_custom: '', cam_label_readout: false, cam_label_readout_color: 'own', corner_radius: 12, readout: ['connection', 'resolution', 'clock'], camera_nav: true, nav_position: 'bottom', switch_effect: 'soft', carousel: false, carousel_interval: 10, carousel_bar: true, carousel_pause: true, fullscreen_carousel: true, fullscreen_nav: true, fullscreen_nav_modes: ['arrows', 'swipe', 'keys'], title_position: 'top-center', quality_position: 'top-right', carousel_pause_position: 'top-right', panel_button_position: 'top-right', controls_position: 'auto', readout_position: 'auto', title_offset: 14, aspect_ratio: '16/9', aspect_ratio_custom: '', video_fit: 'contain', video_fit_fs: 'contain',
         control_panel: true, preset_style: 'auto', privacy_cover: 'black', privacy_cover_small: true, privacy_cover_quality: 'normal', ui: 'own', pip: 'auto', digital_zoom: true, double_tap_zoom: true, muted: true,
         pause_offscreen: true, fullscreen_pause_others: false, background: false, show_status: false, mode: 'auto', still_size: 'medium', server: '', poster: '',
     };
@@ -5830,11 +6194,11 @@
 
     // Felter pr. formular-fane (dem der hentes fra og skrives til konfigurationen)
     const TAB_FIELDS = {
-        layout: ['layout', 'switch_effect', 'camera_nav', 'nav_position', 'carousel', 'carousel_interval', 'carousel_bar', 'carousel_pause', 'fullscreen_carousel', 'fullscreen_nav', 'fullscreen_nav_modes', 'strip', 'grid_columns', 'gap', 'auto_quality', 'animations'],
+        layout: ['layout', 'switch_effect', 'camera_nav', 'nav_position', 'carousel', 'carousel_interval', 'carousel_bar', 'carousel_pause', 'carousel_pause_position', 'fullscreen_carousel', 'fullscreen_nav', 'fullscreen_nav_modes', 'strip', 'grid_columns', 'gap', 'auto_quality', 'animations'],
         intro: ['intro', 'intro_speed'],
-        look: ['accent_color', 'accent_color_custom', 'cam_label', 'cam_label_style', 'cam_label_text', 'cam_label_pos', 'cam_label_pos_small', 'cam_label_pos_fs', 'cam_label_offset', 'cam_label_side', 'cam_label_color', 'cam_label_color_custom', 'cam_label_readout', 'cam_label_readout_color', 'title_position', 'title_offset', 'corner_radius', 'aspect_ratio', 'aspect_ratio_custom', 'video_fit', 'video_fit_fs', 'video_fit_fs_touch', 'readout'],
-        panel: ['control_panel', 'preset_style', 'panel_open', 'panel_layout', 'panel_bg', 'panel_opacity', 'panel_radius', 'panel_width', 'panel_color_on', 'panel_color_on_custom', 'privacy_hides_others', 'privacy_cover', 'privacy_cover_small', 'privacy_cover_quality'],
-        controls: ['ui', 'pip', 'digital_zoom', 'double_tap_zoom', 'muted'],
+        look: ['accent_color', 'accent_color_custom', 'cam_label', 'cam_label_style', 'cam_label_text', 'cam_label_pos', 'cam_label_pos_small', 'cam_label_pos_fs', 'cam_label_offset', 'cam_label_side', 'cam_label_color', 'cam_label_color_custom', 'cam_label_readout', 'cam_label_readout_color', 'title_position', 'title_offset', 'corner_radius', 'aspect_ratio', 'aspect_ratio_custom', 'video_fit', 'video_fit_fs', 'video_fit_fs_touch', 'readout', 'quality_position', 'readout_position'],
+        panel: ['control_panel', 'panel_button_position', 'preset_style', 'panel_open', 'panel_layout', 'panel_bg', 'panel_opacity', 'panel_radius', 'panel_width', 'panel_color_on', 'panel_color_on_custom', 'privacy_hides_others', 'privacy_cover', 'privacy_cover_small', 'privacy_cover_quality'],
+        controls: ['ui', 'pip', 'controls_position', 'digital_zoom', 'double_tap_zoom', 'muted'],
         adv: ['pause_offscreen', 'fullscreen_pause_others', 'background', 'show_status', 'mode', 'still_size', 'server', 'poster'],
     };
 
@@ -5941,12 +6305,12 @@
         layout: [
             {id: 'lay', fields: ['layout', 'strip', 'grid_columns', 'gap', 'auto_quality', 'animations']},
             {id: 'switch', fields: ['switch_effect', 'camera_nav', 'nav_position']},
-            {id: 'car', fields: ['carousel', 'carousel_interval', 'carousel_bar', 'carousel_pause']},
+            {id: 'car', fields: ['carousel', 'carousel_interval', 'carousel_bar', 'carousel_pause', 'carousel_pause_position']},
             {id: 'fs', fields: ['fullscreen_nav', 'fullscreen_nav_modes', 'fullscreen_carousel']},
         ],
         look: [
             {id: 'pic', fields: ['accent_color', 'accent_color_custom', 'corner_radius', 'aspect_ratio', 'aspect_ratio_custom', 'video_fit', 'video_fit_fs', 'video_fit_fs_touch']},
-            {id: 'title', fields: ['title_position', 'title_offset', 'readout']},
+            {id: 'title', fields: ['title_position', 'title_offset', 'quality_position', 'readout', 'readout_position']},
             {id: 'label', fields: ['cam_label', 'cam_label_style', 'cam_label_text', 'cam_label_pos', 'cam_label_pos_small', 'cam_label_pos_fs', 'cam_label_offset', 'cam_label_side', 'cam_label_color', 'cam_label_color_custom', 'cam_label_readout', 'cam_label_readout_color']},
         ],
     };
@@ -6118,7 +6482,8 @@
                 else if (k === 'grid_columns') val = c.grid_columns ? String(c.grid_columns) : 'auto';
                 else if (k === 'carousel_interval') val = String(c.carousel_interval || 10);
                 else if (k === 'switch_effect') val = c.switch_effect || fxDefault(c.layout);
-                else if (k === 'cam_label_pos' || k === 'cam_label_pos_small' || k === 'cam_label_pos_fs') val = clPos(c, k);
+                else if (k === 'cam_label_pos' || k === 'cam_label_pos_small' || k === 'cam_label_pos_fs') val = ovName(clPos(c, k));
+                else if (POS_FIELDS.includes(k) && ovOk(c[k])) val = k === 'nav_position' && ovPos(c[k]) === 'bottom' ? 'bottom' : ovName(ovPos(c[k]));
                 else if (k === 'aspect_ratio') val = this._arIsCustom() ? 'custom' : arNorm(c.aspect_ratio || FIELD_DEF.aspect_ratio);
                 else if (k === 'aspect_ratio_custom') val = this._arText !== undefined ? this._arText : (c.aspect_ratio || FIELD_DEF.aspect_ratio);
                 else if (k === 'cam_label_color_custom') val = parseRgb(c.cam_label_color_custom) || [255, 255, 255];
@@ -6661,11 +7026,11 @@
 
         _itemData(raw) {
             return {
-                el_entity: raw.entity || '', el_name: raw.name || '', el_icon: raw.icon || '',
+                el_entity: raw.entity || '', el_button_text: raw.button_text || '', el_action: draftAction(raw.tap_action) || undefined, el_name: raw.name || '', el_icon: raw.icon || '',
                 el_display: DISPLAYS.includes(raw.display) ? raw.display : 'auto',
                 el_color: raw.color ? 'custom' : 'default', el_color_custom: parseRgb(raw.color) || EL_SWATCH.slice(),
                 el_color_on: raw.color_on ? 'custom' : 'default', el_color_on_custom: parseRgb(raw.color_on) || EL_SWATCH.slice(),
-                el_in_panel: raw.in_panel !== false, el_on_picture: ['left', 'right'].includes(raw.on_picture) ? raw.on_picture : 'none',
+                el_in_panel: raw.in_panel !== false, el_on_picture: picPos(raw.on_picture) || 'none',
                 el_hide_ptz: raw.hide_ptz === true,
                 el_pic_show: PIC_SHOWS.includes(raw.pic_show) ? raw.pic_show : 'auto',
             };
@@ -6730,15 +7095,23 @@
             const put = (k, val, keep) => { if (keep) raw[k] = val; else delete raw[k]; };
             if (raw.type !== 'privacy') raw.entity = (v.el_entity || '').trim();
             const dom = (raw.entity || '').split('.')[0];
+            const act = raw.type === 'privacy' ? null : draftAction(v.el_action);
+            if (act && !raw.entity) delete raw.entity;
             put('name', (v.el_name || '').trim().slice(0, 40), !!(v.el_name || '').trim());
             put('icon', v.el_icon, !!v.el_icon);
-            put('display', v.el_display, raw.type !== 'privacy' && v.el_display && v.el_display !== 'auto' && EL_DISPLAYS(dom).includes(v.el_display));
+            const actItem = !!act && isActItem(Object.assign({}, raw, {tap_action: act}));
+            put('display', v.el_display, raw.type !== 'privacy' && v.el_display && v.el_display !== 'auto' && EL_DISPLAYS(dom, actItem).includes(v.el_display));
+            put('button_text', (v.el_button_text || '').trim().slice(0, 20), actItem && !!(v.el_button_text || '').trim() && (!raw.display || raw.display === 'row'));
             put('color', Array.isArray(v.el_color_custom) ? toHex(v.el_color_custom) : '', v.el_color === 'custom' && Array.isArray(v.el_color_custom));
             put('color_on', Array.isArray(v.el_color_on_custom) ? toHex(v.el_color_on_custom) : '', v.el_color_on === 'custom' && Array.isArray(v.el_color_on_custom));
             put('in_panel', false, v.el_in_panel === false);
-            put('on_picture', v.el_on_picture, v.el_on_picture === 'left' || v.el_on_picture === 'right');
-            put('pic_show', v.el_pic_show, (v.el_on_picture === 'left' || v.el_on_picture === 'right') && PIC_SHOWS.includes(v.el_pic_show));
+            // Gamle værdier (left, right) står urørt, så længe valget ikke ændres
+            if (!picPos(v.el_on_picture)) delete raw.on_picture;
+            else if (picPos(raw.on_picture) !== picPos(v.el_on_picture)) raw.on_picture = v.el_on_picture;
+            put('pic_show', v.el_pic_show, !!picPos(v.el_on_picture) && PIC_SHOWS.includes(v.el_pic_show));
             put('hide_ptz', true, raw.type !== 'privacy' && v.el_hide_ptz === true && ONOFF_DOM.includes(dom));
+            delete raw.tap_action;
+            if (act) raw.tap_action = act;   // altid sidst i elementet
             list[ni] = raw;
             this._setItems(cam, list);
             this._fire();
@@ -6774,15 +7147,16 @@
             list.forEach((raw, ni) => {
                 const row = box.children[ni];
                 const form = row.querySelector('.itemform');
-                const key = `${raw.type === 'privacy'}|${(raw.entity || '').split('.')[0]}|${!!raw.color}|${!!raw.color_on}|${raw.on_picture === 'left' || raw.on_picture === 'right'}`;
+                const aic = isActItem(raw) ? actionIcon(this._hass, raw.tap_action, () => this._syncItems(ci)) : '';
+                const key = `${aic}|${raw.type === 'privacy'}|${isActItem(raw)}|${raw.display === 'button' || raw.display === 'icon'}|${(raw.entity || '').split('.')[0]}|${!!raw.color}|${!!raw.color_on}|${!!picPos(raw.on_picture)}`;
                 if (form.__skey !== key) {
                     form.__skey = key;
-                    form.schema = ITEM_SCHEMA(raw);
+                    form.schema = ITEM_SCHEMA(raw, aic);
                 }
                 form.data = this._itemData(raw);
                 form.hass = this._hass;
-                row.querySelector('.in').textContent = raw.type === 'privacy' ? tr('tile.cp.privacy') : (raw.name || raw.entity || tr('ed.item_n', ni + 1));
-                row.querySelector('.ii').setAttribute('icon', raw.icon || (raw.type === 'privacy' ? 'mdi:shield-lock-outline' : 'mdi:tune-variant'));
+                row.querySelector('.in').textContent = raw.type === 'privacy' ? tr('tile.cp.privacy') : (raw.name || raw.entity || (raw.tap_action && raw.tap_action.perform_action) || tr('ed.item_n', ni + 1));
+                row.querySelector('.ii').setAttribute('icon', raw.icon || aic || (raw.type === 'privacy' ? 'mdi:shield-lock-outline' : 'mdi:tune-variant'));
                 row.querySelector('.iup').disabled = ni === 0;
                 row.querySelector('.idown').disabled = ni === list.length - 1;
             });
@@ -6930,7 +7304,7 @@
             form.data = Object.assign({enabled}, this._ptzEntities(cam), {
                 ptz_style: ptz && PTZ_STYLES.includes(ptz.style) ? ptz.style : 'ring',
                 ptz_size: ptz && PTZ_SIZES[ptz.size] ? ptz.size : 'medium',
-                ptz_pos: ptz && PTZ_POSITIONS.includes(ptz.pos) ? ptz.pos : 'right',
+                ptz_pos: ptz ? ptzPos(ptz.pos) : 'right',
                 ptz_color: ptz && (ptz.color === 'accent' || ptz.color === 'custom') ? ptz.color : 'white',
                 ptz_color_custom: (ptz && parseRgb(ptz.color_custom)) || [79, 216, 255],
                 ptz_opacity: op >= 0 && op <= 1 ? op : 0.4,
