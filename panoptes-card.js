@@ -1,10 +1,11 @@
 /*!
- * Panoptes Card til Home Assistant  (v1.2.0)
+ * Panoptes Card til Home Assistant  (v1.3.0)
  * https://github.com/oreskov/panoptes-card  -  MIT-licens
  *
  * Et kamerakort til go2rtc-streams (erstatter custom:webrtc-camera).
- * Kræver WebRTC Camera-integrationen (HACS, AlexxIT/WebRTC): streams hentes gennem integrationens
- * endpoint /api/webrtc/ws, så kortet også virker uden for hjemmenetværket (fx via Tailscale).
+ * Streams hentes gennem Home Assistant, så kortet også virker uden for hjemmenetværket (fx via Tailscale):
+ * via Panoptes go2rtc (/api/panoptes_go2rtc/ws, rettigheder pr. bruger) eller WebRTC Camera
+ * (AlexxIT/WebRTC, /api/webrtc/ws). Indstillingen `connection` vælger; standard er automatisk.
  * - HD- og SD-stream pr. kamera (WebRTC, MSE, HLS og MJPEG), HD kun hvor billedet er stort.
  * - Ét eller flere kameraer: enkelt, fokus + strip eller gitter, med karrusel og 16 skifteeffekter.
  * - Fuldskærm for hele kortet med kameraskift (pile, miniaturer, swipe, taster).
@@ -24,7 +25,7 @@
 (() => {
     'use strict';
 
-    const VERSION = '1.2.0';
+    const VERSION = '1.3.0';
     /** Frigiver et lærreds pixelhukommelse med det samme (Android WebView venter ellers længe med at rydde op). */
     const freeCv = cv => {
         try { cv.width = 0; cv.height = 0; } catch (e) { /* ignorer */ }
@@ -710,6 +711,10 @@
      * Et element, der henter en stream fra go2rtc via HA og viser den i en <video>.
      * Tilpasset fra VideoRTC (AlexxIT/WebRTC, MIT).
      * ==================================================================== */
+    const PG_WS = '/api/panoptes_go2rtc/ws';        // Panoptes go2rtc-integrationen
+    const PG_FRAME = '/api/panoptes_go2rtc/frame';
+    const CONNECTIONS = ['auto', 'webrtc', 'panoptes'];
+
     class PanoptesPlayer extends HTMLElement {
         constructor() {
             super();
@@ -745,6 +750,8 @@
             this.entity = '';
             this.server = '';
             this.poster = '';
+            this.connection = 'auto';        // auto | webrtc | panoptes (Panoptes go2rtc-integrationen)
+            this._backend = 'webrtc';        // den vej, der faktisk bruges ved seneste forbindelse
 
             this.video = null;
             this.ws = null;
@@ -966,26 +973,43 @@
             if (this.ws || this.pc || this._signing) return false;
             if (!this.url && !this.entity) return false;
 
+            const backend = this._backend = this._pickBackend();
+            if (backend === 'missing') {
+                this._status('error', tr('tile.pg_missing'));
+                return false;
+            }
+
             this._signing = true;
             DBG.n.connect++;
             this._status('loading');
             const gen = this._gen;
 
-            this._hass.callWS({type: 'auth/sign_path', path: '/api/webrtc/ws'}).then(data => {
+            // Parametrene skal med i signeringen: HA tjekker underskriften, og den dækker både sti og
+            // parametre (krævet af WebRTC Camera 3.7.0 og af Panoptes go2rtc).
+            const hass = this._hass;
+            const sign = this._sign = path => hass.callWS({type: 'auth/sign_path', path}).then(data => hass.hassUrl(data.path));
+            const jobs = [];
+
+            if (backend === 'panoptes') {
+                // Panoptes go2rtc tager kun et streamnavn; go2rtc-adressen står i integrationen
+                jobs.push(sign(PG_WS + '?' + new URLSearchParams({stream: this.url})));
+                if (this.poster && !this._posterRemote) jobs.push(sign(PG_FRAME + '?' + new URLSearchParams({stream: this.poster})).catch(() => ''));
+            } else {
+                const params = {};
+                if (this.entity) params.entity = this.entity;
+                else params.url = this.url;
+                if (this.server) params.server = this.server;
+                jobs.push(sign('/api/webrtc/ws?' + new URLSearchParams(params)));
+                if (this.poster && !this._posterRemote) jobs.push(sign('/api/webrtc/ws?' + new URLSearchParams({poster: this.poster})).catch(() => '')); // poster må ikke stoppe streamen
+            }
+
+            Promise.all(jobs).then(([signed, posterURL]) => {
                 this._signing = false;
                 if (gen !== this._gen || !this._active) return;
 
-                const signed = this._hass.hassUrl(data.path);
+                if (posterURL) this.video.poster = posterURL;
 
-                if (this.poster && !this._posterRemote) {
-                    this.video.poster = signed + '&poster=' + encodeURIComponent(this.poster);
-                }
-
-                let wsURL = 'ws' + signed.substring(4);
-                if (this.entity) wsURL += '&entity=' + encodeURIComponent(this.entity);
-                else wsURL += '&url=' + encodeURIComponent(this.url);
-                if (this.server) wsURL += '&server=' + encodeURIComponent(this.server);
-                this.wsURL = wsURL;
+                this.wsURL = 'ws' + signed.substring(4);
 
                 if (!this._startSocket()) this._status('error', tr('tile.cant_connect'));
             }).catch(er => {
@@ -994,6 +1018,32 @@
             });
 
             return true;
+        }
+
+        /** Hvilken integration streamen hentes gennem: 'webrtc', 'panoptes' eller 'missing' (valgt, men ikke installeret). */
+        _pickBackend() {
+            if (this.entity) return 'webrtc';                    // Panoptes go2rtc kender kun go2rtc-streamnavne
+            if (this.connection === 'webrtc') return 'webrtc';
+            const comps = this._hass && this._hass.config && this._hass.config.components;
+            const has = Array.isArray(comps) ? comps.includes('panoptes_go2rtc') : null;
+            if (this.connection === 'panoptes') return has === false ? 'missing' : 'panoptes';
+            return has ? 'panoptes' : 'webrtc';
+        }
+
+        /** Panoptes go2rtc: browseren kan ikke se, hvorfor en WebSocket blev afvist, men stillbilledets
+         *  adresse svarer med en rigtig fejlkode (samme login og rettigheder). Bruges kun efter en fejl. */
+        _diagnose() {
+            if (!this._sign || !this.url) return;
+            const gen = this._gen;
+            this._sign(PG_FRAME + '?' + new URLSearchParams({stream: this.url}))
+                .then(u => fetch(u, {cache: 'no-store'}))
+                .then(r => {
+                    if (gen !== this._gen || this._wasOpen) return;
+                    if (r.status === 403) this._status('error', tr('tile.pg_denied'));
+                    else if (r.status === 503) this._status('error', tr('tile.pg_down'));
+                    else if (r.status === 404) this._status('error', tr('tile.pg_missing'));
+                })
+                .catch(() => {});
         }
 
         _startSocket() {
@@ -1042,7 +1092,8 @@
             }
 
             if (this.video) {
-                this.video.src = '';
+                // removeAttribute i stedet for src = '': en tom src får Firefox til at advare 'Ugyldig URI' (rettet ligesådan i WebRTC Camera 3.7.0)
+                this.video.removeAttribute('src');
                 this.video.srcObject = null;
             }
         }
@@ -1085,7 +1136,7 @@
             if (this.mode.indexOf('mse') >= 0 && ('MediaSource' in window || 'ManagedMediaSource' in window)) {
                 modes.push('mse');
                 this._onMse();
-            } else if (this.mode.indexOf('hls') >= 0 && this.video.canPlayType('application/vnd.apple.mpegurl')) {
+            } else if (this.mode.indexOf('hls') >= 0 && this._backend !== 'panoptes' && this.video.canPlayType('application/vnd.apple.mpegurl')) {
                 modes.push('hls');
                 this._onHls();
             }
@@ -1114,7 +1165,15 @@
             if (this.wsState === WebSocket.CLOSED) return false;
 
             if (!this._wasOpen) {
-                this._status('error', tr('tile.conn_failed'));
+                if (this._backend === 'panoptes') {
+                    this._status('error', tr('tile.pg_failed'));
+                    this._diagnose();
+                } else {
+                    // WebRTC Camera 3.7.0+ afviser url:/server: for brugere, der ikke er administratorer
+                    const user = this._hass && this._hass.user;
+                    const adminOnly = user && user.is_admin === false && (!this.entity || this.server);
+                    this._status('error', tr(adminOnly ? 'tile.conn_admin' : 'tile.conn_failed'));
+                }
             }
 
             this.wsState = WebSocket.CONNECTING;
@@ -3427,6 +3486,7 @@
             p.visibilityThreshold = o.pause ? o.threshold : 0;
             p.visibilityTarget = this.ui.player;
             p.server = o.server;
+            p.connection = o.connection;
             p.setPoster(o.poster);
             this.player = p;
             this._applyStream();
@@ -3460,8 +3520,9 @@
         }
 
         _onStatus({mode, text}) {
-            // Sene fejlbeskeder efter at streamen kører (fx fra reserve-metoder) ignoreres
-            if (mode === 'error' && this.state !== 'loading') return;
+            // Sene fejlbeskeder efter at streamen kører (fx fra reserve-metoder) ignoreres.
+            // En fejl må gerne erstatte en fejl (Panoptes go2rtc finder den præcise årsag lidt efter).
+            if (mode === 'error' && this.state !== 'loading' && this.state !== 'error') return;
 
             if (mode === 'loading') {
                 this.state = 'loading';
@@ -3979,6 +4040,7 @@
                 readoutPos: ovOk(c.readout_position) ? ovPos(c.readout_position) : 'auto',
                 titleOffset: Number.isFinite(parseFloat(c.title_offset)) ? clamp(parseFloat(c.title_offset), 0, 100) : 14,
                 server: c.server || '',
+                connection: CONNECTIONS.includes(c.connection) ? c.connection : 'auto',
                 mode: c.mode || (c.mse === false ? 'webrtc' : c.webrtc === false ? 'mse' : ''),
                 media: c.media || '',
                 layout: ['auto', 'single', 'grid', 'focus'].includes(c.layout) ? c.layout : 'auto',
@@ -4798,9 +4860,11 @@
     en: {
         // label
         'label.name': 'Name',
-        'label.url': 'Stream (go2rtc name or URL)',
+        'label.url': 'Stream (go2rtc name)',
+        'label.connection': 'Connection',
+        'help.connection': 'Which integration the streams come through. Automatic uses Panoptes go2rtc when it is installed (users who are not administrators can then see the streams you allow them), otherwise WebRTC Camera. Cameras with an entity always use WebRTC Camera. Choose WebRTC Camera to use addresses (rtsp://…) or another go2rtc address.',
         'label.mode': 'Display method',
-        'help.mode': 'How the stream is fetched. Automatic tries WebRTC first, then MSE, HLS and MJPEG. Only change this if a camera will not play. Can also be set per stream in YAML.',
+        'help.mode': 'How the stream is fetched. Automatic tries WebRTC first, then MSE, HLS and MJPEG (HLS only through WebRTC Camera). Only change this if a camera will not play. Can also be set per stream in YAML.',
         'label.still_size': 'Picture size for switch effects',
         'help.still_size': 'Effects use a still frame. Smaller is lighter on weak devices.',
         'label.layout': 'Layout',
@@ -5071,7 +5135,8 @@
         'help.cam_label_pos': 'Anything in the same place stands after each other, so nothing overlaps. Choose Hidden to leave it out here. Default is top left.',
         'help.cam_label_pos_small': 'Applies to the thumbnails in Focus + strip and the tiles in the grid. Space is tight there, so Hidden can be a good idea.',
         'help.cam_label_pos_fs': 'Applies to the camera while the card is in fullscreen.',
-        'help.url': 'E.g. hoveddor_hd',
+        'help.url': 'The name in go2rtc, e.g. hoveddor_hd. An address (rtsp://…) only works with WebRTC Camera, and only for administrators (WebRTC Camera 3.7 or later).',
+        'help.url_pg': 'The name in go2rtc, e.g. hoveddor_hd. Addresses (rtsp://…) do not work with Panoptes go2rtc.',
         'help.layout': 'Automatic gives focus + strip with several cameras and single with one camera',
         'help.auto_quality': 'Thumbnails and the grid use the last stream (SD). The large camera and fullscreen use the first (HD).',
         'help.intro': 'Plays when the card loads. The picture is shown only once the stream is running.',
@@ -5091,7 +5156,7 @@
         'help.background': 'The stream never stops, not even when the card is out of view, the tab is hidden or the camera is hidden in fullscreen. Uses more network and power. Overrides the two pause settings above. Picture-in-picture turns this on by itself while it is open.',
         'help.fullscreen_pause_others': 'Saves network and processing power, e.g. on a tablet that stays in fullscreen. The cameras you cannot see disconnect and reconnect when they are needed, so switching camera can take a moment longer, and the thumbnails in the bar stay still.',
         'help.fullscreen_pause_others_off': 'Not available while the carousel switches camera in fullscreen (all cameras would reconnect every time). Turn off "Carousel continues in fullscreen" to use it.',
-        'help.server': 'Only if the stream is on a different go2rtc than the integration\'s',
+        'help.server': 'Only with WebRTC Camera: a different go2rtc than the integration\'s (rarely needed). Not used with Panoptes go2rtc.',
         'help.poster': 'Shown while the stream is loading (optional)',
         'help.privacy': 'E.g. switch.kamera_hoveddor_privacy. Leave empty to not use it.',
         'help.preset': 'E.g. select.kamera_hoveddor_move_to_preset. Leave empty to not show presets.',
@@ -5111,6 +5176,9 @@
         'o.ui.own': 'Own buttons',
         'o.ui.browser': 'Browser\'s own controls',
         'o.ui.none': 'None (clean picture)',
+        'o.connection.auto': 'Automatic',
+        'o.connection.webrtc': 'WebRTC Camera',
+        'o.connection.panoptes': 'Panoptes go2rtc',
         'o.mode.auto': 'Automatic',
         'o.mode.webrtc': 'WebRTC',
         'o.mode.mse': 'MSE',
@@ -5228,7 +5296,12 @@
         'o.switch_effect.slide_grid': 'Slide (the tiles glide into place)',
         // tile
         'tile.cant_connect': 'Can\'t connect',
-        'tile.conn_failed': 'Could not connect. Is the WebRTC Camera integration installed, and does the stream exist?',
+        'tile.conn_failed': 'Could not connect. Is WebRTC Camera or Panoptes go2rtc installed, and does the stream exist?',
+        'tile.conn_admin': 'Could not connect. Since WebRTC Camera 3.7, only administrators can open go2rtc streams by name (url:). Use Panoptes go2rtc, or see the README.',
+        'tile.pg_failed': 'Could not connect through Panoptes go2rtc.',
+        'tile.pg_denied': 'No access to this stream (Panoptes go2rtc → Configure).',
+        'tile.pg_down': 'go2rtc is not responding (Panoptes go2rtc).',
+        'tile.pg_missing': 'Panoptes go2rtc is not installed. Choose another connection under Advanced.',
         'tile.control_panel': 'Control panel',
         'tile.carousel_pause': 'Pause carousel',
         'tile.carousel_resume': 'Resume carousel',
@@ -5272,6 +5345,7 @@
         'ed.remove_camera': 'Remove camera',
         'ed.remove_stream': 'Remove stream',
         'ed.controls_badge': 'Camera controls',
+        'ed.no_stream': 'no stream',
         'ed.tab_cams_n': 'Cameras ({0})',
         // tab
         'tab.cams': 'Cameras',
@@ -5285,9 +5359,11 @@
     da: {
         // label
         'label.name': 'Navn',
-        'label.url': 'Stream (go2rtc-navn eller URL)',
+        'label.url': 'Stream (go2rtc-navn)',
+        'label.connection': 'Forbindelse',
+        'help.connection': 'Hvilken integration streams hentes gennem. Automatisk bruger Panoptes go2rtc, når den er installeret (så kan brugere, der ikke er administratorer, se de streams, du giver dem lov til), ellers WebRTC Camera. Kameraer med en entitet bruger altid WebRTC Camera. Vælg WebRTC Camera for at bruge adresser (rtsp://…) eller en anden go2rtc-adresse.',
         'label.mode': 'Visningsmetode',
-        'help.mode': 'Hvordan streamen hentes. Automatisk prøver WebRTC først, så MSE, HLS og MJPEG. Skift kun, hvis et kamera ikke vil afspille. Kan også sættes pr. stream i YAML.',
+        'help.mode': 'Hvordan streamen hentes. Automatisk prøver WebRTC først, så MSE, HLS og MJPEG (HLS kun via WebRTC Camera). Skift kun, hvis et kamera ikke vil afspille. Kan også sættes pr. stream i YAML.',
         'label.still_size': 'Billedstørrelse til skifteeffekter',
         'help.still_size': 'Effekterne bruger et stillbillede. Mindre er lettere for svage enheder.',
         'label.layout': 'Layout',
@@ -5558,7 +5634,8 @@
         'help.cam_label_pos': 'Alt på samme plads står efter hinanden, så intet overlapper. Vælg Skjult for at undvære det her. Standard er øverst til venstre.',
         'help.cam_label_pos_small': 'Gælder miniaturerne i Fokus + strip og fliserne i gitteret. Her er der trangt, så Skjult kan være en god idé.',
         'help.cam_label_pos_fs': 'Gælder kameraet, mens kortet er i fuldskærm.',
-        'help.url': 'Fx hoveddor_hd',
+        'help.url': 'Navnet fra go2rtc, fx hoveddor_hd. En adresse (rtsp://…) virker kun med WebRTC Camera og kun for administratorer (WebRTC Camera 3.7 og nyere).',
+        'help.url_pg': 'Navnet fra go2rtc, fx hoveddor_hd. Adresser (rtsp://…) virker ikke med Panoptes go2rtc.',
         'help.layout': 'Automatisk giver fokus + strip ved flere kameraer og enkelt ved ét kamera',
         'help.auto_quality': 'Miniaturer og gitter bruger den sidste stream (SD). Det store kamera og fuldskærm bruger den første (HD).',
         'help.intro': 'Afspilles, når kortet indlæses. Billedet vises først, når streamen kører.',
@@ -5578,7 +5655,7 @@
         'help.background': 'Streamen stopper aldrig, heller ikke når kortet er uden for syne, fanen er skjult eller kameraet er skjult i fuldskærm. Bruger mere netværk og strøm. Overstyrer de to pauseindstillinger ovenfor. Billede-i-billede slår den selv til, mens det er åbent.',
         'help.fullscreen_pause_others': 'Sparer netværk og regnekraft, f.eks. på en tablet, der står i fuldskærm. De kameraer, du ikke ser, lukker forbindelsen og åbner den igen, når de skal vises, så kameraskift kan tage et øjeblik længere, og miniaturerne i bjælken står stille.',
         'help.fullscreen_pause_others_off': 'Ikke tilgængelig, mens karrusellen skifter kamera i fuldskærm (alle kameraer ville forbinde igen hver gang). Slå "Karrusel fortsætter i fuldskærm" fra for at bruge den.',
-        'help.server': 'Kun hvis streamen ligger på en anden go2rtc end integrationens',
+        'help.server': 'Kun med WebRTC Camera: en anden go2rtc end integrationens (sjældent nødvendigt). Bruges ikke med Panoptes go2rtc.',
         'help.poster': 'Vises, mens streamen indlæses (valgfri)',
         'help.privacy': 'Fx switch.kamera_hoveddor_privacy. Efterlad tom for ikke at bruge den.',
         'help.preset': 'Fx select.kamera_hoveddor_move_to_preset. Efterlad tom for ikke at vise presets.',
@@ -5598,6 +5675,9 @@
         'o.ui.own': 'Egne knapper',
         'o.ui.browser': 'Browserens egne kontroller',
         'o.ui.none': 'Ingen (rent billede)',
+        'o.connection.auto': 'Automatisk',
+        'o.connection.webrtc': 'WebRTC Camera',
+        'o.connection.panoptes': 'Panoptes go2rtc',
         'o.mode.auto': 'Automatisk',
         'o.mode.webrtc': 'WebRTC',
         'o.mode.mse': 'MSE',
@@ -5715,7 +5795,12 @@
         'o.switch_effect.slide_grid': 'Glid (fliserne glider på plads)',
         // tile
         'tile.cant_connect': 'Kan ikke forbinde',
-        'tile.conn_failed': 'Kunne ikke forbinde. Er WebRTC Camera-integrationen installeret, og findes streamen?',
+        'tile.conn_failed': 'Kunne ikke forbinde. Er WebRTC Camera eller Panoptes go2rtc installeret, og findes streamen?',
+        'tile.conn_admin': 'Kunne ikke forbinde. Fra WebRTC Camera 3.7 kan kun administratorer åbne go2rtc-streams ved navn (url:). Brug Panoptes go2rtc, eller se README.',
+        'tile.pg_failed': 'Kunne ikke forbinde gennem Panoptes go2rtc.',
+        'tile.pg_denied': 'Ingen adgang til denne stream (Panoptes go2rtc → Konfigurér).',
+        'tile.pg_down': 'go2rtc svarer ikke (Panoptes go2rtc).',
+        'tile.pg_missing': 'Panoptes go2rtc er ikke installeret. Vælg en anden forbindelse under Avanceret.',
         'tile.control_panel': 'Kontrolpanel',
         'tile.carousel_pause': 'Pause karrusel',
         'tile.carousel_resume': 'Fortsæt karrusel',
@@ -5759,6 +5844,7 @@
         'ed.remove_camera': 'Fjern kamera',
         'ed.remove_stream': 'Fjern stream',
         'ed.controls_badge': 'Kamerastyring',
+        'ed.no_stream': 'ingen stream',
         'ed.tab_cams_n': 'Kameraer ({0})',
         // tab
         'tab.cams': 'Kameraer',
@@ -6099,7 +6185,12 @@
     ];
 
     /** multi: flere kameraer i et layout med flere fliser; blocked: fuldskærmskarrusel kører; bg: "Stop aldrig streams" er slået til (overstyrer pauserne). */
-    const ADV_SCHEMA = (multi, blocked, bg) => [
+    const ADV_SCHEMA = (multi, blocked, bg, conn) => [
+        sel('connection', [
+            {value: 'auto', label: tr('o.connection.auto')},
+            {value: 'webrtc', label: tr('o.connection.webrtc')},
+            {value: 'panoptes', label: tr('o.connection.panoptes')},
+        ]),
         {name: 'pause_offscreen', selector: {boolean: {}}, disabled: !!bg, reason: 'bg'},
         ...(multi ? [{name: 'fullscreen_pause_others', selector: {boolean: {}}, disabled: !!(blocked || bg), reason: bg ? 'bg' : 'car'}] : []),
         bool('background'),
@@ -6110,7 +6201,8 @@
             {value: 'small', label: tr('o.still_size.small')},
             {value: 'full', label: tr('o.still_size.full')},
         ]),
-        {name: 'server', selector: {text: {}}},
+        // go2rtc-adressen står i Panoptes go2rtc-integrationen, så feltet giver kun mening for WebRTC Camera
+        ...(conn === 'panoptes' ? [] : [{name: 'server', selector: {text: {}}}]),
         {name: 'poster', selector: {text: {}}},
     ];
 
@@ -6179,7 +6271,7 @@
         video_fit_fs_touch: 'follow',
         accent_color: 'primary', accent_color_custom: '', cam_label: false, cam_label_style: 'pill', cam_label_text: 'number', cam_label_pos: 'top-left', cam_label_pos_small: 'top-left', cam_label_pos_fs: 'top-left', cam_label_offset: 14, cam_label_side: 10, cam_label_color: 'auto', cam_label_color_custom: '', cam_label_readout: false, cam_label_readout_color: 'own', corner_radius: 12, readout: ['connection', 'resolution', 'clock'], camera_nav: true, nav_position: 'bottom', switch_effect: 'soft', carousel: false, carousel_interval: 10, carousel_bar: true, carousel_pause: true, fullscreen_carousel: true, fullscreen_nav: true, fullscreen_nav_modes: ['arrows', 'swipe', 'keys'], title_position: 'top-center', quality_position: 'top-right', carousel_pause_position: 'top-right', panel_button_position: 'top-right', controls_position: 'auto', readout_position: 'auto', title_offset: 14, aspect_ratio: '16/9', aspect_ratio_custom: '', video_fit: 'contain', video_fit_fs: 'contain',
         control_panel: true, preset_style: 'auto', privacy_cover: 'black', privacy_cover_small: true, privacy_cover_quality: 'normal', ui: 'own', pip: 'auto', digital_zoom: true, double_tap_zoom: true, muted: true,
-        pause_offscreen: true, fullscreen_pause_others: false, background: false, show_status: false, mode: 'auto', still_size: 'medium', server: '', poster: '',
+        pause_offscreen: true, fullscreen_pause_others: false, background: false, show_status: false, mode: 'auto', still_size: 'medium', server: '', poster: '', connection: 'auto',
     };
 
     const TABS = [
@@ -6199,7 +6291,7 @@
         look: ['accent_color', 'accent_color_custom', 'cam_label', 'cam_label_style', 'cam_label_text', 'cam_label_pos', 'cam_label_pos_small', 'cam_label_pos_fs', 'cam_label_offset', 'cam_label_side', 'cam_label_color', 'cam_label_color_custom', 'cam_label_readout', 'cam_label_readout_color', 'title_position', 'title_offset', 'corner_radius', 'aspect_ratio', 'aspect_ratio_custom', 'video_fit', 'video_fit_fs', 'video_fit_fs_touch', 'readout', 'quality_position', 'readout_position'],
         panel: ['control_panel', 'panel_button_position', 'preset_style', 'panel_open', 'panel_layout', 'panel_bg', 'panel_opacity', 'panel_radius', 'panel_width', 'panel_color_on', 'panel_color_on_custom', 'privacy_hides_others', 'privacy_cover', 'privacy_cover_small', 'privacy_cover_quality'],
         controls: ['ui', 'pip', 'controls_position', 'digital_zoom', 'double_tap_zoom', 'muted'],
-        adv: ['pause_offscreen', 'fullscreen_pause_others', 'background', 'show_status', 'mode', 'still_size', 'server', 'poster'],
+        adv: ['connection', 'pause_offscreen', 'fullscreen_pause_others', 'background', 'show_status', 'mode', 'still_size', 'server', 'poster'],
     };
 
     const EDITOR_CSS = `
@@ -6423,7 +6515,16 @@
             form.schema = schema;
             form.hass = this._hass;
             form.computeLabel = s => trOr('label.' + s.name, s.name);
-            form.computeHelper = s => s.disabled ? trOr('help.' + s.name + (s.reason === 'bg' ? '_off_bg' : '_off'), trOr('help.' + s.name, '')) : trOr('help.' + s.name, '');
+            form.computeHelper = s => s.name === 'url' && !s.disabled ? tr(this._viaPanoptes() ? 'help.url_pg' : 'help.url') : s.disabled ? trOr('help.' + s.name + (s.reason === 'bg' ? '_off_bg' : '_off'), trOr('help.' + s.name, '')) : trOr('help.' + s.name, '');
+        }
+
+        /** Kun editoren: går kortets streams gennem Panoptes go2rtc? (Samme regel som kortets _pickBackend.) Til hjælpetekster. */
+        _viaPanoptes() {
+            const c = this._config || {};
+            if (c.connection === 'panoptes') return true;
+            if (c.connection === 'webrtc') return false;
+            const comps = this._hass && this._hass.config && this._hass.config.components;
+            return Array.isArray(comps) && comps.includes('panoptes_go2rtc');
         }
 
         /** Skriver felter til konfigurationen. Kun værdier, der afviger fra standarden, kommer i YAML. */
@@ -6848,7 +6949,7 @@
             block.querySelector('.cn').textContent = cam.name || tr('camera_n', ci + 1);
             const ctl = (!!cam.control && Object.keys(cam.control).some(k => cam.control[k])) || (cam.panel_mode && cam.panel_mode !== 'default' && this._itemsOf(cam).length > 0);
             block.querySelector('.badges').innerHTML =
-                `<span>${streams.length ? streams.map((s, i) => s.name || `S${i}`).join(' · ') : 'ingen stream'}</span>` +
+                `<span>${streams.length ? streams.map((s, i) => esc(s.name || `S${i}`)).join(' · ') : esc(tr('ed.no_stream'))}</span>` +
                 (ptz ? '<ha-icon icon="mdi:arrow-all" title="PTZ"></ha-icon>' : '') +
                 (ctl ? '<ha-icon icon="mdi:tune-variant" title="' + tr('ed.controls_badge') + '"></ha-icon>' : '');
         }
@@ -6922,10 +7023,11 @@
                 const multi = c.cameras.length > 1 && c.layout !== 'single';
                 const blocked = multi && c.layout !== 'grid' && c.carousel === true && c.fullscreen_carousel !== false;
                 const bg = c.background === true;
-                const key = `${multi}|${blocked}|${bg}`;
+                const conn = CONNECTIONS.includes(c.connection) ? c.connection : 'auto';
+                const key = `${multi}|${blocked}|${bg}|${conn}`;
                 if (key !== this._advKey) {
                     this._advKey = key;
-                    setSchema(ADV_SCHEMA(multi, blocked, bg));
+                    setSchema(ADV_SCHEMA(multi, blocked, bg, conn));
                 }
             } else if (id === 'controls') {
                 const mode = this._uiMode();

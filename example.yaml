@@ -4,7 +4,7 @@
 # Replace the stream names (front_door_hd and so on) with the stream names from your own go2rtc,
 # and the entity names with entities from your own setup.
 
-# 1) Front door, new format (recommended)
+# 1) Front door, one camera
 type: custom:panoptes-card
 visibility:
   - condition: state
@@ -48,20 +48,7 @@ cameras:
         entity_id: button.camera_driveway_move_down
 
 ---
-# 3) The old webrtc-camera format works too (change only the type)
-type: custom:panoptes-card
-streams:
-  - url: front_door_hd
-    name: HD
-    mode: webrtc
-  - url: front_door_sd
-    name: SD
-    mode: webrtc
-muted: true
-ui: true
-
----
-# 4) Several cameras: focus + strip (HD on the large one, SD in the thumbnails)
+# 3) Several cameras: focus + strip (HD on the large one, SD in the thumbnails)
 type: custom:panoptes-card
 grid_options:
   columns: full
@@ -89,7 +76,7 @@ strip: right       # auto, right or bottom
 gap: 8
 
 ---
-# 5) Grid, two columns, SD only until a tile is opened in fullscreen
+# 4) Grid, two columns, SD only until a tile is opened in fullscreen
 type: custom:panoptes-card
 cameras:
   - name: Front door
@@ -104,7 +91,7 @@ layout: grid
 grid_columns: 2
 
 ---
-# 6) Startup animation: frame draw in amber, slow
+# 5) Startup animation: frame draw in amber, slow
 type: custom:panoptes-card
 cameras:
   - name: Front door
@@ -116,7 +103,7 @@ accent_color: amber # primary (default), ice, white, green, amber, red, violet o
 intro_speed: slow   # fast, normal or slow
 
 ---
-# 7) One camera at a time with switching, rounded corners and technical readout
+# 6) One camera at a time with switching, rounded corners and technical readout
 type: custom:panoptes-card
 layout: single
 corner_radius: 20
@@ -128,7 +115,7 @@ cameras:
     streams: [{name: HD, url: driveway_hd}, {name: SD, url: driveway_sd}]
 
 ---
-# 8) Camera controls with privacy, presets, patrol and light
+# 7) Camera controls with privacy, presets, patrol and light
 type: custom:panoptes-card
 privacy_cover: network
 cameras:
@@ -142,7 +129,7 @@ cameras:
       light: light.camera_driveway_floodlight_timed
 
 ---
-# 8b) Your own panel: privacy, a floodlight with a slider and a mode list, plus one button on the picture
+# 7b) Your own panel: privacy, a floodlight with a slider and a mode list, plus one button on the picture
 type: custom:panoptes-card
 panel_layout: grid
 panel_color_on: custom
@@ -166,7 +153,7 @@ cameras:
         hide_ptz: true
 
 ---
-# 9) Carousel that switches camera every 15 seconds
+# 8) Carousel that switches camera every 15 seconds
 type: custom:panoptes-card
 layout: single
 carousel: true
@@ -179,7 +166,7 @@ cameras:
     streams: [{name: HD, url: driveway_hd}]
 
 ---
-# 10) Switch camera in fullscreen with thumbnails and arrow keys
+# 9) Switch camera in fullscreen with thumbnails and arrow keys
 type: custom:panoptes-card
 layout: auto
 fullscreen_nav_modes: [arrows, thumbs, keys]   # arrows, thumbs, swipe, keys
@@ -191,7 +178,7 @@ cameras:
     streams: [{name: HD, url: driveway_hd}]
 
 ---
-# 11) Camera label and accent color
+# 10) Camera label and accent color
 type: custom:panoptes-card
 accent_color: custom
 accent_color_custom: '#ffb02e'
@@ -202,7 +189,7 @@ cam_label_side: 12           # distance from the side in px (corners)
 cam_label_text: name         # number or name (the name in the label; then hide the title with title_position: hidden)
 cam_label_offset: 14         # distance from the edge in px
 cam_label_readout: true      # the readout at the bottom in the same style
-cam_label_pos: top-left      # the large camera: top-left, top-center, top-right, bottom-left, bottom-center, bottom-right or hidden
+cam_label_pos: top-left      # the large camera: one of the nine places or hidden
 cam_label_pos_small: hidden  # small tiles (strip and grid)
 cam_label_pos_fs: bottom-left # fullscreen
 cameras:
@@ -215,7 +202,7 @@ cameras:
       - {url: garage_hd, name: HD}
 
 ---
-# 12) Picture fit: a 4:3 camera in a 16:9 card, and the whole screen in fullscreen
+# 11) Picture fit: a 4:3 camera in a 16:9 card, and the whole screen in fullscreen
 type: custom:panoptes-card
 aspect_ratio: 16/9           # 16/9, 4/3, 21/9, 3/2, 1/1, 9/16 or your own, for example 16/10
 video_fit: contain           # on the card: contain (whole picture), fill (stretch) or cover (crop)
@@ -231,7 +218,7 @@ cameras:
       - {url: front_door_hd, name: HD}
 
 ---
-# 13) PTZ arrows in your own style: four round buttons, large, bottom right, in the theme colour
+# 12) PTZ arrows in your own style: four round buttons, large, bottom right, in the theme color
 type: custom:panoptes-card
 cameras:
   - name: Driveway
@@ -248,8 +235,9 @@ cameras:
       pos: bottom-right        # top-left, top, top-right, left, center, right (default), bottom-left, bottom, bottom-right
       color: accent            # white (default), accent or custom (then color_custom: '#4fd8ff')
       opacity: 0.6             # visibility until you point at the arrows (0 to 1)
+
 ---
-# 14) Panel buttons with actions: a service call without an entity, a link to another page, and more info on a sensor
+# 13) Panel buttons with actions: a service call without an entity, a link to another page, and more info on a sensor
 type: custom:panoptes-card
 cameras:
   - name: Front door
@@ -274,8 +262,9 @@ cameras:
           navigation_path: /lovelace/garage
       - entity: sensor.front_door_temperature
         tap_action: {action: more-info}
+
 ---
-# 15) Place everything yourself: nine places (top-left, top-center, top-right, middle-left, center, middle-right, bottom-left, bottom-center, bottom-right)
+# 14) Place everything yourself: nine places (top-left, top-center, top-right, middle-left, center, middle-right, bottom-left, bottom-center, bottom-right)
 type: custom:panoptes-card
 cam_label: true
 title_position: top-left         # the title and the camera label share the top left
@@ -300,3 +289,12 @@ cameras:
   - name: Garden
     streams:
       - {name: HD, url: garden_hd}
+
+---
+# 15) Choose the connection (only needed if you use both integrations, or an address as stream)
+type: custom:panoptes-card
+connection: webrtc     # auto (default), webrtc or panoptes
+cameras:
+  - name: Garage
+    streams:
+      - {url: 'rtsp://192.168.1.20:554/stream1', name: HD}   # an address works only with webrtc, for administrators

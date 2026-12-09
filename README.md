@@ -1,6 +1,6 @@
 # Panoptes Card
 
-A Home Assistant card for go2rtc camera streams. HD/SD switching, PTZ, a control panel you build yourself, digital zoom, several cameras in one card and a visual editor. It is a replacement for `custom:webrtc-camera`.
+A Home Assistant card for go2rtc camera streams. HD/SD switching, PTZ, a control panel you build yourself, digital zoom, several cameras in one card and a visual editor.
 
 ![Focus layout with a strip of cameras](https://raw.githubusercontent.com/oreskov/panoptes-card/main/images/overview.png)
 
@@ -14,7 +14,6 @@ A Home Assistant card for go2rtc camera streams. HD/SD switching, PTZ, a control
 - Picture fit (contain, fill or cover) for the card, for each camera and for fullscreen, also separately for phones and tablets.
 - Startup animation, accent color, a camera label in nine styles, title and technical readout.
 - A visual editor in English and Danish, following the Home Assistant language.
-- The old `webrtc-camera` format (`streams:` and `ptz:`) still works, so you can often change only the `type:`.
 
 ## Previews
 
@@ -31,8 +30,11 @@ The pictures use made-up scenes instead of real camera feeds.
 
 ## Requirements
 
-- The **WebRTC Camera** integration ([`AlexxIT/WebRTC`](https://github.com/AlexxIT/WebRTC)) must be installed and set up in Home Assistant. Panoptes Card gets its streams through the integration's endpoint, so it also works from outside your home network (for example over Tailscale). Without the integration the card shows "Could not connect".
+- One of these integrations, installed and set up in Home Assistant. The card gets its streams through Home Assistant, so it also works from outside your home network (for example over Tailscale):
+  - **Panoptes go2rtc** ([`oreskov/panoptes-go2rtc`](https://github.com/oreskov/panoptes-go2rtc)), the companion integration. Every user must be logged in to Home Assistant; administrators can see all go2rtc streams, and you choose which streams each of the other users may see. Needs only go2rtc. See [Panoptes go2rtc](#panoptes-go2rtc).
+  - **WebRTC Camera** ([`AlexxIT/WebRTC`](https://github.com/AlexxIT/WebRTC)). Without any of them the card shows "Could not connect".
 - go2rtc with your streams (the same stream names you use today, for example `front_door_hd`).
+- **WebRTC Camera 3.7.0 or later:** from this version only Home Assistant **administrators** can open streams by name (`url:`) or use `server:`. This is a security change in the integration. Other users need Panoptes go2rtc or a camera entity (`entity: camera.front_door`). Use Panoptes Card 1.3.0 or later with WebRTC Camera 3.7.0.
 
 ## Installation
 
@@ -84,24 +86,26 @@ cameras:
 
 Use the stream names from your own go2rtc. More examples are in [`example.yaml`](example.yaml).
 
-### Coming from `webrtc-camera`
+## Panoptes go2rtc
 
-Change only the type. The old format keeps working:
+Panoptes go2rtc is a small companion integration that sends your go2rtc streams to the card through Home Assistant, with the user's Home Assistant login:
 
-```yaml
-type: custom:panoptes-card
-streams:
-  - url: front_door_hd
-    name: HD
-    mode: webrtc
-  - url: front_door_sd
-    name: SD
-    mode: webrtc
-```
+- Administrators can see every stream in go2rtc.
+- For each of the other users you tick the streams they may see (**Settings → Devices & services → Panoptes go2rtc → Configure**). A new stream in go2rtc is not shown to them until you tick it.
+- The card can only ask for a stream by name, never for an address, another server or a template.
+- It only needs go2rtc (started by WebRTC Camera, the go2rtc add-on, Docker or another machine). WebRTC Camera can stay installed next to it.
 
-If you open such a card in the visual editor and change something, it is saved in the newer `cameras:` format. The card itself works unchanged until you change something.
+The card's setting **Connection** (`connection`, under **Advanced**) chooses the way:
 
----
+| Value | What happens |
+|---|---|
+| `auto` (default) | Panoptes go2rtc when it is installed, otherwise WebRTC Camera. |
+| `webrtc` | Always WebRTC Camera. |
+| `panoptes` | Always Panoptes go2rtc. The card says so if it is not installed. |
+
+Cameras with `entity:` always use WebRTC Camera. Panoptes go2rtc opens streams by name only. The go2rtc address is set in the integration, so `server:` is not used, and HLS is not available yet (MSE and WebRTC work).
+
+A stream with an address (for example `rtsp://…`) or a camera with `server:` needs WebRTC Camera. Set `connection: webrtc` for it, because `auto` uses Panoptes go2rtc whenever it is installed. WebRTC Camera 3.7.0 and later only allows this for administrators.
 
 ## Several cameras
 
@@ -110,7 +114,7 @@ If you open such a card in the visual editor and change something, it is saved i
 - **Grid:** `grid_columns` 1 to 4 (automatic from the width). Clicking a tile opens it in fullscreen.
 - **HD only where it matters (`auto_quality`, on by default):** the main camera, single and fullscreen use the first stream (HD). Thumbnails and grid use the last (SD). Write HD first and SD last. The quality button on the main camera can override this.
 - Thumbnails and grid tiles show only the picture and the title. Buttons, PTZ and zoom are on the main camera and in fullscreen.
-- Every camera has its own `ptz:`. A `ptz:` at the top of the card applies to the first camera, so old setups keep working.
+- Every camera has its own `ptz:`. A `ptz:` at the top of the card applies to the first camera.
 
 ## Switching camera and quality
 
@@ -118,7 +122,7 @@ If you open such a card in the visual editor and change something, it is saved i
 
 When you switch camera, the old picture stays frozen until the new camera plays, and then the card changes with the chosen effect. The same goes for switching between HD and SD: the picture stays frozen until the new quality plays and then fades over, while the quality button pulses briefly. The speed follows `intro_speed`.
 
-The effect is chosen under **Layout** and applies to both Single and Focus + strip. In Single, Slide pushes the picture out to the side. In Focus + strip, Slide makes the tiles glide into place, while the other effects swap the tiles at once and let the new main camera replace the old one with the effect. `animations: false` turns off all switch effects in Focus + strip.
+The effect is chosen under **Layout** and applies to both Single and Focus + strip. In Single, Slide pushes the picture out to the side. In Focus + strip, Slide moves the tiles into their new places. All other effects change the tiles at once and play the effect on the new main camera. `animations: false` turns off all switch effects in Focus + strip.
 
 Values for `switch_effect`:
 
@@ -225,7 +229,8 @@ cameras:
 - **pic_show:** what an element shows on the picture. Default: only the icon on switches and buttons, icon and value on read-outs. Other choices: `icon`, `value` (status only), `icon_value`, `name_icon_value` and `name`. Buttons have no status, so they keep their icon.
 - **Status text:** the status is shown in Home Assistant's own wording and language (for example "Off" or "Slukket").
 - **Copy a whole panel:** under the element list, "Copy panel" stores the camera's panel and "Paste panel" puts it on another camera, also on another dashboard. If pasting does not work in your browser, a text box appears where you paste the copied text. A camera with the standard panel has nothing to copy until you press "Insert standard elements". The entity names follow along, so change them on the new camera.
-- **On the picture:** `on_picture` puts an element directly on the picture, on the large camera and in fullscreen. The places are `top-left`, `top`, `top-right`, `middle-left`, `center`, `middle-right`, `bottom-left`, `bottom` and `bottom-right` (`top-center` and `bottom-center` also work). Elements in the same place stand together: in a column at the sides and in the middle, in a row at the top and bottom. The elements share their place with everything else that stands there and make room for it (see "Placing things on the picture"), so nothing overlaps; the corner is free when nothing else is placed there. If there is no room, the rest moves into the panel. The older values `left` and `right` still work and mean `top-left` and `top-right`. Select and slider elements on the picture are read-only.
+- **On the picture:** `on_picture` puts an element directly on the picture, on the large camera and in fullscreen. The places are `top-left`, `top`, `top-right`, `middle-left`, `center`, `middle-right`, `bottom-left`, `bottom` and `bottom-right` (`top-center` and `bottom-center` also work, and `left` and `right` mean `top-left` and `top-right`). Select and slider elements on the picture are read-only.
+- **Several elements in one place:** they stand together, in a column at the sides and in the middle, and in a row at the top and bottom. They share the place with the title, the buttons and everything else placed there, and nothing overlaps (see "Placing things on the picture"). If there is no room, the rest moves into the panel.
 - **Services:** without an action the card only calls a few services: switch on/off, select option, button press, script and scene on, number set value and light brightness. Anything else comes from an action you choose (see below).
 
 ### Actions
@@ -260,7 +265,7 @@ panel_items:
     tap_action: {action: more-info}   # tap to open the entity's history
 ```
 
-- **action:** `perform-action` (call a service, with `perform_action`, `data` and `target`), `toggle`, `more-info` or `navigate` (with `navigation_path`). The older names `call-service`, `service` and `service_data` work too.
+- **action:** `perform-action` (call a service, with `perform_action`, `data` and `target`), `toggle`, `more-info` or `navigate` (with `navigation_path`). `call-service`, `service` and `service_data` are also accepted.
 - **Without an entity:** only `perform-action` and `navigate` work. `toggle` and `more-info` need the element's entity.
 - **With an entity:** the action replaces the automatic behavior of switches, lights, buttons and sensors. The element is then a button, but it is still shown as on when the entity is on, so `color_on` works. Selects and numbers keep their own list or slider.
 - **Icon:** without an `icon`, an element with `perform-action` and no entity uses the icon Home Assistant has for that action (for example the dock icon for `vacuum.return_to_base`). `toggle`, `more-info` and `navigate` get a fixed icon. If Home Assistant has no icon for the action, the card shows a neutral one. An `icon` you set always wins.
@@ -286,7 +291,7 @@ These settings apply to the whole card (the Panel tab in the editor).
 
 ### Placing things on the picture
 
-Everything on the picture stands in one of nine places: top, middle and bottom on the left, in the centre and on the right. The names are `top-left`, `top-center`, `top-right`, `middle-left`, `center`, `middle-right`, `bottom-left`, `bottom-center` and `bottom-right`.
+Everything on the picture stands in one of nine places: top, middle and bottom on the left, in the center and on the right. The names are `top-left`, `top-center`, `top-right`, `middle-left`, `center`, `middle-right`, `bottom-left`, `bottom-center` and `bottom-right`.
 
 | What | Setting | Default |
 |---|---|---|
@@ -307,7 +312,7 @@ Fine-tuning the distances: `title_offset` sets how far the top row stands from t
 
 The places share the height of the picture. When there is no room for all panel elements on the picture, the rest go into the panel. The button row and the readout stay at the bottom over the full width until you give them a place.
 
-The older names `top`, `bottom`, `left` and `right` still work.
+`top`, `bottom`, `left` and `right` also work as names.
 
 ## Startup animation
 
@@ -338,7 +343,7 @@ Everything can be set in the visual editor. Default values are not written to th
 | `layout` | `auto` | `auto`, `focus`, `grid` or `single`. See "Several cameras". |
 | `switch_effect` | `soft` in Single, `slide` in Focus + strip | Effect when switching camera. See the list under "Switching camera and quality". |
 | `camera_nav` | `true` | With `layout: single` and several cameras: arrows at the sides and dots at the bottom to switch camera. On touch you can also swipe. |
-| `nav_position` | `bottom` | Placement of the camera switch: `sides` (one arrow on each side) or one of the nine places (`top-left` to `bottom-right`), where arrows and dots stand together in a pill. `bottom` is the bottom centre. |
+| `nav_position` | `bottom` | Placement of the camera switch: `sides` (one arrow on each side) or one of the nine places (`top-left` to `bottom-right`), where arrows and dots stand together in a pill. `bottom` is the bottom center. |
 | `carousel` | `false` | Carousel: switches the shown camera automatically (layout Single, and the main camera in Focus + strip). |
 | `carousel_interval` | `10` | Seconds between switches (3 to 600). The editor offers 5, 10, 15, 30 and 60. |
 | `carousel_bar` | `true` | A thin line at the bottom that fills up toward the next switch. |
@@ -381,7 +386,7 @@ cameras:
 
 | Setting | Default | What it does |
 |---|---|---|
-| `streams` | | (Old format) List directly on the card. Each stream has `url` (go2rtc name or URL), `name`, `mode`, `media` and optionally `entity`. |
+| `streams` | | (Short form) A list of streams directly on the card, without `cameras:`. Each stream has `url` (go2rtc name; an address only with WebRTC Camera and only for administrators), `name`, `mode`, `media` and optionally `entity`. |
 | `mode` | automatic | How the stream is fetched: leave empty for automatic (tries WebRTC, then MSE, HLS and MJPEG), or choose `webrtc`, `mse`, `hls` or `mjpeg`. Can also be set on a single stream. Under **Advanced** in the editor. |
 | `muted` | `true` | Sound off by default. |
 | `ui` | `own` | Buttons on the picture: `own` (the card's own buttons: fullscreen, screenshot, picture-in-picture, play, sound; the same on every device), `browser` (the browser's own player controls, only on the large camera, never on small tiles; they look different in every browser) or `none` (a clean picture, the browser's picture-in-picture button is hidden too). |
@@ -394,7 +399,8 @@ cameras:
 | `intersection` | `0.5` | How much of the card must be visible. `0` turns the pause off. |
 | `background` | `false` | The stream never stops, not even out of view, in a hidden tab or hidden in fullscreen. Overrides `pause_offscreen` and `fullscreen_pause_others`. Uses more network and power. Picture-in-picture turns it on by itself while it is open. |
 | `poster` | | go2rtc stream name or image URL shown while the stream loads. |
-| `server` | | Another go2rtc address (rarely needed). |
+| `server` | | Another go2rtc address (rarely needed). Only with WebRTC Camera. |
+| `connection` | `auto` | Which integration the streams come through: `auto`, `webrtc` or `panoptes`. See [Panoptes go2rtc](#panoptes-go2rtc). |
 
 ### Look
 
@@ -431,7 +437,7 @@ A small label next to the title, by default `CAM 01` (the camera's place in the 
 | `cam_label_readout` | `false` | The technical readout at the bottom gets the same style and color as the label. |
 | `cam_label_readout_color` | `own` | `own` (the readout uses the style's own colors) or `label` (the same text color and background as the label). Only relevant together with `cam_label_color`. |
 
-`visibility` and `grid_options` (for example `columns: full`) are handled by Home Assistant itself and work as before, also with the privacy switch.
+`visibility` and `grid_options` (for example `columns: full`) are handled by Home Assistant and work as on any other card.
 
 ### Control panel
 
@@ -491,7 +497,7 @@ ptz:
   color: accent
 ```
 
-Elements on the picture make room for the arrows. If they do not fit, the rest goes to the panel as before.
+Elements on the picture make room for the arrows. If they do not fit, the rest goes to the panel.
 
 ## Performance
 
@@ -515,13 +521,22 @@ If a tablet or an old phone stutters: use a grid with fewer cameras, keep the SD
 ## Troubleshooting
 
 **"Could not connect"**
-Check that the WebRTC Camera integration is installed and that the stream name exists in go2rtc.
+Check that Panoptes go2rtc or WebRTC Camera is installed and that the stream name exists in go2rtc. If Panoptes go2rtc is installed and the stream is an address (`rtsp://…`), use a stream name instead, or set `connection: webrtc` (this works for administrators only).
+
+**"Since WebRTC Camera 3.7, only administrators can open go2rtc streams by name"**
+From WebRTC Camera 3.7.0, only administrators can use `url:` and `server:` (see Requirements). For other users, install Panoptes go2rtc and tick their streams, or use a camera entity (`entity:`).
+
+**"No access to this stream (Panoptes go2rtc → Configure)"**
+The user is not allowed to see that stream. Tick it for the user under Panoptes go2rtc → Configure. Changes work at once.
+
+**"go2rtc is not responding" / "Panoptes go2rtc is not installed"**
+Check that go2rtc runs and that the address in Panoptes go2rtc is right, or choose another **Connection** under Advanced.
 
 **The card does not exist ("Custom element doesn't exist")**
-The resource is not added, or the cache must be cleared (Ctrl+F5). Open F12 → Console. It should say `PANOPTES-CARD v1.2.0` when the card is loaded.
+The resource is not added, or the cache must be cleared (Ctrl+F5). Open F12 → Console. It should say `PANOPTES-CARD v1.3.0` when the card is loaded.
 
 **It works at home but not from outside**
-The card uses the WebRTC Camera integration's endpoint through Home Assistant. If Home Assistant itself works from outside (for example over Tailscale), the cameras do too. A direct `server:` address to go2rtc only works where that address can be reached.
+The card gets its streams through Home Assistant (Panoptes go2rtc or WebRTC Camera). If Home Assistant itself works from outside (for example over Tailscale), the cameras do too. A direct `server:` address to go2rtc (WebRTC Camera only) works only where that address can be reached.
 
 **Reporting a problem, or measuring load**
 Add `debug: true` to the card's YAML (there is no editor switch for it). A small box appears on the card with the version, uptime, memory use, how many streams are running and how many videos and canvases exist. Include its text if you open an issue on GitHub. Remove the line again when you are done.
@@ -551,6 +566,14 @@ All texts are in the `STRINGS` object, with the keys `label.*`, `help.*` and `o.
 
 ## Release notes
 
+**1.3.0**
+
+- New companion integration **Panoptes go2rtc**: users who are not administrators can see the go2rtc streams you allow them, with their Home Assistant login and without camera entities.
+- New setting **Connection** (`connection`, under Advanced): automatic, WebRTC Camera or Panoptes go2rtc. Automatic uses Panoptes go2rtc when it is installed.
+- Clear messages when Panoptes go2rtc refuses a stream, when go2rtc is not responding, or when the integration is missing.
+- Only stream names work with Panoptes go2rtc. Addresses and `server:` need `connection: webrtc` (administrators only).
+- Works with WebRTC Camera 3.7.0. The card now signs the stream name, `server:` and the poster together with the address (before, every connection was refused). Users who are not administrators get a clear message instead of an endless spinner when WebRTC Camera 3.7.0 refuses `url:` (see Requirements).
+
 **1.2.0**
 
 *Placement*
@@ -560,7 +583,7 @@ All texts are in the `STRINGS` object, with the keys `label.*`, `help.*` and `o.
 - Panel elements can run an action on tap (`tap_action`): call a service, toggle, open more info or go to a page. Chosen in the editor under **Action on tap**.
 - An element with an action and no icon of its own uses the icon Home Assistant has for that action (for example the dock icon for `vacuum.return_to_base`).
 - An element no longer needs an entity: with an action that does not use one, it is a plain button with a name and an icon, in the panel or on the picture.
-- Elements on the picture can be placed in nine places (top, middle and bottom on each side and in the centre, `on_picture`), not just in a left or right column. `left` and `right` still work.
+- Elements on the picture can be placed in nine places (top, middle and bottom on each side and in the center, `on_picture`), not just in a left or right column. `left` and `right` still work.
 - Elements with an action can look like a row with a small button (default), one button with icon and name (`display: button`) or just a round icon (`display: icon`). The text on the small button can be changed (`button_text`).
 
 **1.1.0**
